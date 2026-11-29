@@ -1,5 +1,7 @@
 """``narratty tape``: print the generated VHS tape."""
 
+# aihealth: disable=excess_arguments -- typer command: each parameter is one of its CLI options
+
 from __future__ import annotations
 
 from pathlib import Path

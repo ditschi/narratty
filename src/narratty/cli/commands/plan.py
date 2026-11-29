@@ -1,14 +1,22 @@
 """``narratty plan``: print the timeline without rendering."""
 
+# aihealth: disable=excess_arguments -- typer command: each parameter is one of its CLI options
+
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 
 from narratty.cli.arguments import SpecArgument
 from narratty.cli.options import EndCardOption, ImageOption, OfflineOption, RuntimeOption
 from narratty.runtime import Runtime
+
+if TYPE_CHECKING:
+    from rich.table import Table
+
+    from narratty.timeline import SceneTiming, Timeline
 
 
 def _seconds(ms: int) -> str:
@@ -27,45 +35,19 @@ def plan_command(
     image: str | None = ImageOption,
 ) -> None:
     """Show when each scene starts, how long it lasts and the total video length."""
-    from rich.table import Table
-
     if sources:
         _print_sources(spec)
         return
 
     from narratty.build import plan
-    from narratty.container import delegate
-    from narratty.end_card import container_flag
     from narratty.ui.console import err, out
 
     # A draft only estimates narration lengths: no TTS, nothing the container is needed for.
     if not draft:
-        code = delegate(
-            "plan", spec, runtime=runtime, image=image, extra_args=[container_flag(spec, end_card)]
-        )
-        if code is not None:
-            raise typer.Exit(code)
+        _delegate(spec, end_card, runtime, image)
     with err.status("estimating narration" if draft else "synthesizing narration"):
         planned = plan(spec, offline=offline, end_card=end_card, draft=draft)
-    table = Table(show_header=True, header_style="bold")
-    for column in ("scene", "start", "actions", "narration", "length"):
-        table.add_column(column, justify="left" if column == "scene" else "right")
-    for timing in planned.timeline.scenes:
-        if timing.hidden:
-            table.add_row(f"{timing.scene_id} [dim](hidden)[/]", "", "", "", "")
-            continue
-        narration = _seconds(timing.audio_ms) if timing.audio_ms else ""
-        name = timing.scene_id + (f" [dim](×{timing.timelapse:g}, plus waits)[/]" if timing.timelapse else "")
-        table.add_row(
-            name,
-            _seconds(timing.start_ms),
-            _seconds(timing.action_ms),
-            narration,
-            _seconds(timing.length_ms),
-        )
-    if planned.timeline.end_card_ms:
-        table.add_row("[dim]end card[/]", "", "", "", _seconds(planned.timeline.end_card_ms))
-    out.print(table)
+    out.print(_timeline_table(planned.timeline))
     out.print(
         f"total: {_seconds(planned.timeline.total_ms)}" + (" (estimated)" if draft else ""), highlight=False
     )
@@ -74,6 +56,40 @@ def plan_command(
             f"with command durations measured by `narratty check` in: {', '.join(measured)}",
             highlight=False,
         )
+
+
+def _delegate(spec: Path, end_card: bool | None, runtime: Runtime, image: str | None) -> None:
+    """Plan in a container when ``runtime`` resolves to one, and exit with its code."""
+    from narratty.cli.progress import exit_if_delegated
+    from narratty.container import delegate
+    from narratty.end_card import container_flag
+
+    exit_if_delegated(
+        delegate("plan", spec, runtime=runtime, image=image, extra_args=[container_flag(spec, end_card)])
+    )
+
+
+def _timeline_table(timeline: Timeline) -> Table:
+    """One row per scene, plus the end card."""
+    from rich.table import Table
+
+    table = Table(show_header=True, header_style="bold")
+    for column in ("scene", "start", "actions", "narration", "length"):
+        table.add_column(column, justify="left" if column == "scene" else "right")
+    for timing in timeline.scenes:
+        table.add_row(*_scene_row(timing))
+    if timeline.end_card_ms:
+        table.add_row("[dim]end card[/]", "", "", "", _seconds(timeline.end_card_ms))
+    return table
+
+
+def _scene_row(timing: SceneTiming) -> tuple[str, str, str, str, str]:
+    """The cells of ``timing``'s row: name, start, actions, narration and length."""
+    if timing.hidden:
+        return f"{timing.scene_id} [dim](hidden)[/]", "", "", "", ""
+    narration = _seconds(timing.audio_ms) if timing.audio_ms else ""
+    name = timing.scene_id + (f" [dim](×{timing.timelapse:g}, plus waits)[/]" if timing.timelapse else "")
+    return name, _seconds(timing.start_ms), _seconds(timing.action_ms), narration, _seconds(timing.length_ms)
 
 
 def _print_sources(spec: Path) -> None:
