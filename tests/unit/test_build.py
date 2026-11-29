@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -362,7 +362,8 @@ class SubtitleCase:
     (SubtitleCase("track", None, False), "track"),
     (SubtitleCase("track", None, True), "burn"),
     (SubtitleCase("track", "files", True), "files"),
-])  # fmt: skip
+], ids=lambda value: "-".join(map(str, astuple(value))) if isinstance(value, SubtitleCase) else None,
+)  # fmt: skip
 def test_subtitle_mode(case: SubtitleCase, expected: str, tmp_path: Path) -> None:
     from dataclasses import replace
 

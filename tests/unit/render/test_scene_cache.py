@@ -1,6 +1,7 @@
 """Keys for recordings that share scene state."""
 
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
@@ -9,7 +10,7 @@ from narratty.render.scene_cache import SceneCache, ScenePositions, scene_keys, 
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
 
-TWO_SCENES = {"first": "first", "second": "second"}
+TWO_SCENES = MappingProxyType({"first": "first", "second": "second"})
 
 SPEC = """\
 end_card: false

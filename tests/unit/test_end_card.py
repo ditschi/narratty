@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from pathlib import Path
 
 import pytest
@@ -75,6 +75,7 @@ class Choice:
         (Choice(True, False, False), True),
         (Choice(False, True, True), False),
     ],
+    ids=lambda value: "-".join(map(str, astuple(value))) if isinstance(value, Choice) else None,
 )
 def test_flag_beats_spec_beats_config(tmp_path: Path, choice: Choice, expected: bool) -> None:
     directory = _config(tmp_path, f"[end_card]\nenabled = {str(choice.in_config).lower()}\n")

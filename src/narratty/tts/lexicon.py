@@ -14,7 +14,8 @@ an all-lowercase term matches any case. A leading dot is spoken as "dot" (``.git
 → "dot gitignore"), also before a matched term.
 """
 
-# aihealth: disable=primitive_obsession -- apply()'s re.Match[str] callback counts as str; the rest is 6 of 19
+# aihealth: disable=primitive_obsession -- false positive: re.sub's re.Match[str] callback counts as str
+# (without it 6 of 19 parameters are primitive, under the 30 % threshold)
 
 from __future__ import annotations
 

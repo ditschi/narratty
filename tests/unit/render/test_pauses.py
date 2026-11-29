@@ -112,7 +112,7 @@ def test_pause_ends_skip_hidden_time_and_scale_to_the_video() -> None:
         "Sleep",
     )
     stamps = [0.0, 0.1, 0.2, 0.3, 5.0, 5.0, 6.0, 7.0, 8.0, 8.5, 20.0, 21.0]
-    printed = [*_printed(commands, stamps), LogLine(21.5, "  "), LogLine(22.0, "Creating v.mp4...")]
+    printed = [*_printed(commands, stamps), LogLine(22.0, "Creating v.mp4...")]
     tape = Tape("", commands, (Pause(6, 3000, "a"), Pause(11, 2000, None)))
     # Visible: 5.0 → 8.0 (3 s) and 20.0 → 22.0 (2 s); the video is 10 % longer.
     assert pause_ends_ms(tape, _recorded(printed, 5500)) == [2200, 5500]
