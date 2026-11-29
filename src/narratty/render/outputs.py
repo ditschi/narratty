@@ -5,6 +5,9 @@ submitted with Enter and where the prompt came back. The output of a command is 
 the shell printed in between, as plain text.
 """
 
+# aihealth: disable=primitive_obsession -- compares printed text with expected text: the strings
+# and offsets are the data itself, and wrapping them in classes would only add indirection.
+
 from __future__ import annotations
 
 import difflib
@@ -59,21 +62,35 @@ _PROMPT_SP = re.compile(r"[%#]? {8,}\r \r")
 def plain_lines(text: str, prompt: str) -> list[str]:
     """``text`` as the lines a reader sees: no escape sequences, the rest of the typed
     line and the prompt that follows the output left out."""
-    lines = []
-    for row in _PROMPT_SP.sub("\n", ESCAPE.sub("", text)).split("\n"):
-        row = row.removesuffix("\r").rsplit("\r", 1)[-1]  # a lone \r redraws the line
-        kept: list[str] = []
-        for char in row:
-            if char == "\b":
-                kept = kept[:-1]
-            elif char >= " " or char == "\t":
-                kept.append(char)
-        lines.append("".join(kept).expandtabs().rstrip())
-    lines = lines[1:]  # the rest of the typed line, before its line break
-    if lines and prompt.strip() and lines[-1].startswith(prompt.rstrip()):
-        lines.pop()
-    elif lines and prompt.strip() and lines[-1].endswith(prompt.rstrip()):
-        lines[-1] = lines[-1].removesuffix(prompt.rstrip())  # output without a final newline
+    rows = _PROMPT_SP.sub("\n", ESCAPE.sub("", text)).split("\n")
+    lines = [_visible(row) for row in rows[1:]]  # rows[0]: the rest of the typed line
+    return _trimmed(_without_prompt(lines, prompt))
+
+
+def _visible(row: str) -> str:
+    """``row`` as drawn: a lone \\r redraws the line, a backspace takes back a character."""
+    row = row.removesuffix("\r").rsplit("\r", 1)[-1]
+    kept: list[str] = []
+    for char in row:
+        if char == "\b":
+            kept = kept[:-1]
+        elif char >= " " or char == "\t":
+            kept.append(char)
+    return "".join(kept).expandtabs().rstrip()
+
+
+def _without_prompt(lines: list[str], prompt: str) -> list[str]:
+    """``lines`` without the prompt that came back after them."""
+    mark = prompt.rstrip()
+    if not lines or not prompt.strip():
+        return lines
+    if lines[-1].startswith(mark):
+        return lines[:-1]
+    return [*lines[:-1], lines[-1].removesuffix(mark)]  # output without a final newline
+
+
+def _trimmed(lines: list[str]) -> list[str]:
+    """``lines`` without blank lines at either end."""
     while lines and not lines[-1]:
         lines.pop()
     while lines and not lines[0]:
@@ -103,7 +120,7 @@ def matches(expected: Sequence[str], actual: Sequence[str]) -> bool:
         if i < len(expected) and expected[i].strip() == ELLIPSIS:
             star, resume = i, j
             i += 1
-        elif i < len(expected) and _line_fits(expected[i], actual[j]):
+        elif i < len(expected) and _line_pattern(expected[i].rstrip()).fullmatch(actual[j]):
             i += 1
             j += 1
         elif star >= 0:
@@ -116,14 +133,9 @@ def matches(expected: Sequence[str], actual: Sequence[str]) -> bool:
     return i == len(expected)
 
 
-def _line_fits(expected: str, actual: str) -> bool:
-    if ELLIPSIS not in expected:
-        return expected.rstrip() == actual
-    return _line_pattern(expected.rstrip()).fullmatch(actual) is not None
-
-
 @functools.lru_cache(maxsize=256)
 def _line_pattern(expected: str) -> re.Pattern[str]:
+    """``expected`` as a pattern: ``...`` stands for any text, the rest for itself."""
     return re.compile(".*".join(re.escape(part) for part in expected.split(ELLIPSIS)))
 
 
