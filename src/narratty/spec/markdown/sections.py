@@ -1,5 +1,7 @@
 """Which blocks of a Markdown doc an entry's ``sections`` select."""
 
+# aihealth: disable=primitive_obsession -- heading names and block indices as the entry and lint.py give them
+
 from __future__ import annotations
 
 import difflib

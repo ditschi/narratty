@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,23 +28,32 @@ from narratty.spec.model import SLIDE_IMAGE_TYPES
 _FOCUS = re.compile(r"^[\w-]+$")
 
 
+@dataclass(frozen=True)
+class View:
+    """A slide or web page shown while the text around it is spoken: its block, action and note."""
+
+    block: Block
+    action: dict[str, Any]
+    what: str
+
+
 class ViewBuilder(SceneWriter):
     """The comments and blocks that show slides or web pages."""
 
-    def show_view(self, block: Block, action: dict[str, Any], what: str) -> None:
+    def show_view(self, view: View) -> None:
         """A browser view or slide from the next paragraph on, until the next command or heading."""
         self.flush()  # the page appears with its paragraph, not with the narration before
         self.diagram = self.held = None
-        self.pending_view(block, action, what)
+        self.pending_view(view)
         self.after = 1  # the paragraph it appears with is its own, not a lead-in
 
-    def pending_view(self, block: Block, action: dict[str, Any], what: str) -> None:
+    def pending_view(self, view: View) -> None:
         """Show ``action`` with the text around it, up to the next block."""
         if self.image:  # a slide after a slide: the first one keeps its text
             self.flush_view()
         self.prose_before()
-        self.overlays.append((None, action))
-        self.unassigned.append((block, what))
+        self.overlays.append((None, view.action))
+        self.unassigned.append((view.block, view.what))
         self.image = True
         self.after = len(self.spoken)
 
@@ -56,7 +66,9 @@ class ViewBuilder(SceneWriter):
         if not isinstance(options, dict):
             raise directive.error("expected a URL or a mapping")
         if "url" in options:
-            self.show_view(directive.block, {"browser": options}, f"browser comment: opens {options['url']}")
+            self.show_view(
+                View(directive.block, {"browser": options}, f"browser comment: opens {options['url']}")
+            )
         else:
             self.link = (directive, options)
 
@@ -75,7 +87,11 @@ class ViewBuilder(SceneWriter):
         except LinkError as error:
             raise directive.error(str(error)) from error
         self.show_view(
-            directive.block, {"browser": {"url": url, **options}}, f"browser comment: opens {text!r} ({url})"
+            View(
+                directive.block,
+                {"browser": {"url": url, **options}},
+                f"browser comment: opens {text!r} ({url})",
+            )
         )
 
     # ── slides ──
@@ -89,7 +105,7 @@ class ViewBuilder(SceneWriter):
         name = str(options.pop("html"))
         hold = options.pop("hold", None)
         slide = {**options, "html": directive.embed_html(name)}
-        self.show_view(directive.block, {"slide": slide}, f"slide comment: shows {name}")
+        self.show_view(View(directive.block, {"slide": slide}, f"slide comment: shows {name}"))
         self.hold_slide(slide, hold)
 
     def take_slide(self) -> dict[str, Any] | None:
@@ -109,10 +125,10 @@ class ViewBuilder(SceneWriter):
         if self.held is not None:
             self.held = (slide, self.held[1])
 
-    def show_slide(self, block: Block, slide: dict[str, Any], what: str) -> None:
-        """Show ``slide`` like an image, kept up as its slide comment's ``hold`` says."""
-        self.pending_view(block, {"slide": slide}, what)
-        self.hold_slide(slide, self.keep)
+    def show_slide(self, view: View) -> None:
+        """Show the slide of ``view`` like an image, kept up as its slide comment's ``hold`` says."""
+        self.pending_view(view)
+        self.hold_slide(view.action["slide"], self.keep)
 
     def show_image(self, block: Image) -> None:
         """Show the image as a slide while the text around it is spoken, up to the next block."""
@@ -123,7 +139,7 @@ class ViewBuilder(SceneWriter):
         data = data_url(SLIDE_IMAGE_TYPES[path.suffix.lower()], path.read_bytes())
         look = _titled(look, block.alt if self.entry.image_titles else None)
         self.diagram = None
-        self.show_slide(block, {**look, "image": data}, "image: shown as a slide")
+        self.show_slide(View(block, {"slide": {**look, "image": data}}, "image: shown as a slide"))
 
     def image_path(self, block: Image) -> Path | None:
         """The local image file to show; None (noted) when it is left out."""
@@ -148,7 +164,7 @@ class ViewBuilder(SceneWriter):
             self.note(block, None, "mermaid block: left out (images: false)")
             return
         self.diagram = {**look, "mermaid": block.content}
-        self.show_slide(block, self.diagram, "mermaid block: shown as a slide")
+        self.show_slide(View(block, {"slide": self.diagram}, "mermaid block: shown as a slide"))
 
     def show_code(self, attrs: BlockOptions) -> None:
         """A code slide while the text around it is spoken, like an image; nothing is written."""
@@ -162,7 +178,7 @@ class ViewBuilder(SceneWriter):
         look = _titled(look, block.title)
         slide = {**look, "code": code} | ({"lang": block.lang} if block.lang else {})
         self.diagram = None
-        self.pending_view(block, {"slide": slide}, f"{block.lang or 'code'} block: shown as a slide")
+        self.pending_view(View(block, {"slide": slide}, f"{block.lang or 'code'} block: shown as a slide"))
 
     def focus_comment(self, directive: Directive) -> None:
         """Start a new narrated scene that focuses another node in the last Mermaid diagram.
@@ -208,7 +224,7 @@ class ViewBuilder(SceneWriter):
             self.update_held(page)
             if ms:
                 self.emit(block, {"id": self.next_id(None), "actions": [{"slide": page}, {"hold": ms}]})
-            self.pending_view(block, {"slide": page}, f"pause comment: table page {page['page']}")
+            self.pending_view(View(block, {"slide": page}, f"pause comment: table page {page['page']}"))
             return
         if not ms:
             self.note(block, None, "pause comment: the scene ends here")
@@ -292,10 +308,10 @@ class ViewBuilder(SceneWriter):
         per_page = look.get("rows")
         count = -(-len(block.rows) // per_page) if isinstance(per_page, int) and per_page > 0 else 1
         if count == 1:
-            self.show_slide(block, {**look, "table": table}, "table: shown as a slide")
+            self.show_slide(View(block, {"slide": {**look, "table": table}}, "table: shown as a slide"))
             return
         pages = [{**look, "table": table, "page": number} for number in range(1, count + 1)]
-        self.show_slide(block, pages[0], f"table: shown as a slide, page 1 of {count}")
+        self.show_slide(View(block, {"slide": pages[0]}, f"table: shown as a slide, page 1 of {count}"))
         self.pages, self.pages_block = pages[1:], block
 
 

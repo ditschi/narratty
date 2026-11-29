@@ -1,5 +1,7 @@
 """The options a doc gives in ``narratty:`` comments and in a block's ``narratty="…"`` attribute."""
 
+# aihealth: disable=primitive_obsession -- checks raw YAML values and option text, plain values by nature
+
 from __future__ import annotations
 
 import base64
@@ -218,10 +220,7 @@ class BlockOptions:
 def run_options(raw: dict[str, Any], origin: Origin) -> dict[str, Any]:
     """The options of a run comment or ``narratty`` attribute, checked and filled in."""
     options = dict(raw)
-    if "say" in options and options["say"] not in SAY:
-        raise origin.error(f"say must be one of {', '.join(SAY)}, got {options['say']!r}")
-    if "instead" in options and not _is_command(options["instead"]):
-        raise origin.error("instead must be the command to run")
+    _check_say_instead(options, origin)
     if "lines" in options:
         options["lines"] = _lines(options["lines"], origin)
     if "until" in options:
@@ -229,6 +228,13 @@ def run_options(raw: dict[str, Any], origin: Origin) -> dict[str, Any]:
     if extra := [key for key in ("then", "timeout") if key in options]:
         raise origin.error(f"{extra[0]} needs until")
     return options
+
+
+def _check_say_instead(options: dict[str, Any], origin: Origin) -> None:
+    if "say" in options and options["say"] not in SAY:
+        raise origin.error(f"say must be one of {', '.join(SAY)}, got {options['say']!r}")
+    if "instead" in options and not _is_command(options["instead"]):
+        raise origin.error("instead must be the command to run")
 
 
 def _is_command(value: Any) -> bool:

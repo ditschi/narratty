@@ -1,5 +1,7 @@
 """The actions of the scenes made from a doc: commands run, typed or written to files."""
 
+# aihealth: disable=primitive_obsession -- shell command text in, action mappings of the spec out
+
 from __future__ import annotations
 
 import posixpath
@@ -59,12 +61,17 @@ class CommandBlock:
 
     def check(self) -> None:
         """Options of a run comment or attribute that do not fit the block."""
-        block, options, run, count = self.block, self.options, self.run, len(self.commands)
+        block, options, run = self.block, self.options, self.run
         if "hidden" in options and "say" in run:
             raise fail(block.file, block.line, "say does not apply to hidden blocks")
         no_run = [key for key in ("instead", "lines", "until") if key in run] if "no-run" in options else []
         if no_run:
             raise fail(block.file, block.line, f"{no_run[0]} does not apply to no-run blocks")
+        self.check_count()
+
+    def check_count(self) -> None:
+        """``instead`` needs one command, ``until`` at least one."""
+        block, run, count = self.block, self.run, len(self.commands)
         if "instead" in run and count != 1:
             raise fail(
                 block.file, block.line, f"instead needs a block with one command; this one has {count}"

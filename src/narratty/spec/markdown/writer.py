@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import Enum
@@ -17,7 +19,7 @@ from narratty.spec.markdown.kinds import is_item
 from narratty.spec.markdown.parse import Block, Code, Text
 from narratty.spec.markdown.prose import key_point
 from narratty.spec.markdown.sections import did_you_mean
-from narratty.spec.markdown.speech import breadcrumb_text, id_part
+from narratty.spec.markdown.speech import breadcrumb_text
 from narratty.spec.model import MarkdownEntry, MarkdownNarration
 
 PROSE_MIN_WORDS = 15  # text before a block's lead-in shorter than this stays with the block
@@ -37,8 +39,8 @@ class Note:
 class SceneWriter:
     """Pending narration, overlays and notes, turned into scenes."""
 
-    def __init__(self, prefix: str, narration: MarkdownNarration, entry: MarkdownEntry) -> None:
-        self.prefix = prefix
+    def __init__(self, path: Path, narration: MarkdownNarration, entry: MarkdownEntry) -> None:
+        self.prefix = entry.id_prefix or id_part(path.stem) or "doc"
         self.narration = narration
         self.entry = entry
         self.defaults = entry.defaults.model_dump(exclude_none=True)
@@ -202,22 +204,18 @@ class SceneWriter:
             return None
         return self.detach(self.after + 1)
 
-    def prose_units(self, count: int) -> list[tuple[Block, str]] | None:
-        """The first ``count`` spoken texts with their sources, if they get prose slides."""
-        units = self.spoken_sources()
-        if self.entry.prose != "slides" or not count:
-            return None
-        return None if units is None else units[:count]
-
     def prose_scenes(self, count: int) -> bool:
         """With prose slides, a scene per paragraph or list item of the first ``count`` spoken texts.
 
         Paragraphs show the list of their key points, list items the list's items; the one
         spoken is marked. Returns False (and changes nothing) when it does not apply.
         """
-        used = self.prose_units(count)
-        if used is None:
+        units = self.spoken_sources()
+        if self.entry.prose != "slides" or not count:
             return False
+        if units is None:
+            return False
+        used = units[:count]
         rest = self.detach(count)
         notes, overlays = list(self.unassigned), self.overlays
         carried: tuple[list[str], list[tuple[Block, str]]] = ([], [])  # short texts spoken with the next
@@ -233,11 +231,16 @@ class SceneWriter:
                 continue
             self.spoken = [*carried[0], text]
             self.unassigned = [*carried[1], *before, (block, what + slide.note)]
-            self.overlays = [*overlays, (None, {"slide": slide.slide(self.title)})]
+            self.overlays = [*overlays, (None, {"slide": self.prose_slide(slide)})]
             carried, overlays = ([], []), []
             self.scene(SceneDraft(self.unassigned[0][0], self.next_id(None)))
         self.spoken, self.unassigned = rest[0], notes + rest[1]
         return True
+
+    def prose_slide(self, slide: _ProseSlide) -> dict[str, Any]:
+        """The prose slide of a spoken text, with the section's title."""
+        points = {"points": list(slide.points)} | ({"current": slide.current} if slide.current else {})
+        return {"title": self.title, **points} if self.title else points
 
     # ── scenes ──
 
@@ -307,6 +310,12 @@ class SceneWriter:
                 )
 
 
+def id_part(text: str) -> str:
+    """``text`` as part of a scene id: ASCII, lower case, ``-`` between words."""
+    ascii_text = unicodedata.normalize("NFKD", text.replace("ß", "ss")).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9_]+", "-", ascii_text.lower()).strip("-_")
+
+
 def _index_of(notes: list[tuple[Block, str]], block: Block) -> int:
     """The position of the note on ``block`` among ``notes``."""
     return next(number for number, (source, _) in enumerate(notes) if source is block)
@@ -344,12 +353,6 @@ class _ProseSlide:
     current: int
     note: str
 
-    def slide(self, title: str) -> dict[str, Any]:
-        slide: dict[str, Any] = {"points": list(self.points)} | (
-            {"current": self.current} if self.current else {}
-        )
-        return {"title": title, **slide} if title else slide
-
 
 def _prose_slides(units: Sequence[tuple[Block, str]]) -> list[_ProseSlide | None]:
     """The slide of each spoken text (None: a short text, spoken with the next one)."""
@@ -359,7 +362,7 @@ def _prose_slides(units: Sequence[tuple[Block, str]]) -> list[_ProseSlide | None
     point, item, group = 0, 0, -1
     for number, role in enumerate(roles):
         if role is _Role.ITEM:
-            if _starts_list(roles, number):
+            if roles[number - 1 : number] != [_Role.ITEM]:  # the first item of a list
                 group, item = group + 1, 0
             item += 1
             slides.append(_ProseSlide(lists[group], item, ", shown on a list slide"))
@@ -371,10 +374,6 @@ def _prose_slides(units: Sequence[tuple[Block, str]]) -> list[_ProseSlide | None
         else:
             slides.append(None)
     return slides
-
-
-def _starts_list(roles: list[_Role], number: int) -> bool:
-    return number == 0 or roles[number - 1] is not _Role.ITEM
 
 
 def _prose_roles(units: Sequence[tuple[Block, str]]) -> list[_Role]:
@@ -404,7 +403,7 @@ def _prose_content(
         if roles[number] is _Role.POINT:
             paragraphs.append(key_point(_source(block) or text))
         elif roles[number] is _Role.ITEM:
-            if _starts_list(roles, number):
+            if roles[number - 1 : number] != [_Role.ITEM]:
                 lists.append([])
             lists[-1].append(_source(block) or text)
     return paragraphs, lists

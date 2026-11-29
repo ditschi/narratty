@@ -27,8 +27,9 @@ from narratty.spec.markdown.kinds import VISUALS, is_shell, is_terminal, is_visu
 from narratty.spec.markdown.parse import FOOTNOTE, Block, Code, Comment, Dropped, Heading, Image, Table, Text
 from narratty.spec.markdown.shell import split_commands
 from narratty.spec.markdown.source import fail
-from narratty.spec.markdown.speech import id_part, spoken_text
+from narratty.spec.markdown.speech import spoken_text
 from narratty.spec.markdown.views import ViewBuilder
+from narratty.spec.markdown.writer import id_part
 
 
 class Builder(ViewBuilder):

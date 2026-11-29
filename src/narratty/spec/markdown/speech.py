@@ -1,9 +1,6 @@
-"""Text derived from a doc: how paragraphs are spoken, breadcrumbs and scene ids."""
+"""Text derived from a doc: how paragraphs are spoken, and breadcrumbs."""
 
 from __future__ import annotations
-
-import re
-import unicodedata
 
 from narratty.spec.markdown.parse import SENTENCE_END, Text
 from narratty.spec.model import HeadingOverlays, MarkdownEntry
@@ -60,9 +57,3 @@ def breadcrumb_text(parts: list[str], settings: HeadingOverlays) -> str:
     if len(text) > settings.max_length:
         text = text[: settings.max_length - 1].rstrip() + "…"
     return text
-
-
-def id_part(text: str) -> str:
-    """``text`` as part of a scene id: ASCII, lower case, ``-`` between words."""
-    ascii_text = unicodedata.normalize("NFKD", text.replace("ß", "ss")).encode("ascii", "ignore").decode()
-    return re.sub(r"[^a-z0-9_]+", "-", ascii_text.lower()).strip("-_")

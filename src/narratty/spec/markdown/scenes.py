@@ -17,7 +17,7 @@ from narratty.spec.markdown.directives import COMMENT as _COMMENT
 from narratty.spec.markdown.directives import yaml_value as _yaml_value
 from narratty.spec.markdown.parse import Block
 from narratty.spec.markdown.sections import select_sections
-from narratty.spec.markdown.speech import breadcrumb_text, id_part
+from narratty.spec.markdown.speech import breadcrumb_text
 from narratty.spec.markdown.writer import Note
 from narratty.spec.model import MarkdownEntry, MarkdownNarration
 
@@ -44,7 +44,7 @@ def build_scenes(
     blocks: list[Block], entry: MarkdownEntry, path: Path, narration: MarkdownNarration
 ) -> Expansion:
     """The scenes of ``blocks`` for ``entry``, in the order of ``entry.sections``."""
-    builder = Builder(entry.id_prefix or id_part(path.stem) or "doc", narration, entry)
+    builder = Builder(path, narration, entry)
     for start, end in select_sections(blocks, entry.sections):
         builder.add(blocks[start:end])
     builder.check_overrides(blocks)

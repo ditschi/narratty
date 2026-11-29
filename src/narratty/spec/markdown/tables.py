@@ -1,5 +1,7 @@
 """Tables read row by row, as a ``table`` comment asks."""
 
+# aihealth: disable=primitive_obsession -- table cells, headers and say templates are plain text of the doc
+
 from __future__ import annotations
 
 import re
@@ -61,16 +63,16 @@ class SpokenTable:
         return {**self.look, "table": self.table, "highlight": row.number}
 
     def rows(self) -> list[TableRow]:
-        block = self.block
+        block, phrases = self.block, self.phrases
+        texts = (
+            phrases
+            if isinstance(phrases, list)
+            else [row_text(block.header, row, phrases) for row in block.rows]
+        )
         return [
-            TableRow(Block(block.file, line), number, self.row_text(number, row))
-            for number, (row, line) in enumerate(zip(block.rows, block.row_lines, strict=True), 1)
+            TableRow(Block(block.file, line), number, text)
+            for number, (text, line) in enumerate(zip(texts, block.row_lines, strict=True), 1)
         ]
-
-    def row_text(self, number: int, row: Sequence[str]) -> str:
-        if isinstance(self.phrases, list):
-            return self.phrases[number - 1]
-        return row_text(self.block.header, row, self.phrases)
 
     def draft(self, row: TableRow, scene_id: str) -> SceneDraft:
         """The scene of ``row``: after the pause (if any), or held a while when nothing is spoken."""
