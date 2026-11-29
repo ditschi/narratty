@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import os
 import termios
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -67,26 +67,9 @@ def pause_ends_ms(
     the time (seconds) each was printed. Hidden stretches are left out, and the result
     is scaled to the video's real length, since VHS's frame rate drifts a little.
     """
-    progress = list(printed)
-    for index, keyword in enumerate(commands):
-        if index >= len(progress) or progress[index][1].split(maxsplit=1)[0] != keyword:
-            raise RenderError(
-                "could not follow VHS's progress output to find the pauses",
-                hint="Build without --fast.",
-            )
-    starts = [stamp for stamp, _ in progress[: len(commands)]]
-    end = progress[len(commands)][0] if len(progress) > len(commands) else starts[-1]
-    visible_before: list[float] = []  # recorded seconds before each command starts
-    recorded, visible, started = 0.0, False, False
-    for index, keyword in enumerate(commands):
-        if visible:
-            recorded += starts[index] - starts[index - 1]
-        visible_before.append(recorded)
-        if not started and keyword not in _SETTINGS:
-            started, visible = True, keyword != "Hide"  # recording starts after the settings
-        elif keyword in ("Hide", "Show"):
-            visible = keyword == "Show"
-    total = recorded + (end - starts[-1] if visible else 0.0)
+    progress = _Progress(commands, list(printed))
+    progress.check()
+    visible_before, total = progress.visible_seconds()
     scale = video_ms / (total * 1000) if total else 1.0
     ends = []
     for pause in pauses:
@@ -94,6 +77,41 @@ def pause_ends_ms(
         seconds = visible_before[after] if after < len(commands) else total
         ends.append(round(seconds * 1000 * scale))
     return ends
+
+
+@dataclass(frozen=True)
+class _Progress:
+    """VHS's progress lines (time printed, text) for a tape's command keywords."""
+
+    commands: Sequence[str]
+    printed: list[tuple[float, str]]
+
+    def check(self) -> None:
+        """Fail unless VHS printed every command, in order."""
+        for index, keyword in enumerate(self.commands):
+            printed = self.printed[index][1].split(maxsplit=1)[0] if index < len(self.printed) else None
+            if printed != keyword:
+                raise RenderError(
+                    "could not follow VHS's progress output to find the pauses",
+                    hint="Build without --fast.",
+                )
+
+    def visible_seconds(self) -> tuple[list[float], float]:
+        """Recorded seconds before each command starts, and in total; hidden time not counted."""
+        count = len(self.commands)
+        starts = [stamp for stamp, _ in self.printed[:count]]
+        end = self.printed[count][0] if len(self.printed) > count else starts[-1]
+        visible_before: list[float] = []
+        recorded, visible, started = 0.0, False, False
+        for index, keyword in enumerate(self.commands):
+            if visible:
+                recorded += starts[index] - starts[index - 1]
+            visible_before.append(recorded)
+            if not started and keyword not in _SETTINGS:
+                started, visible = True, keyword != "Hide"  # recording starts after the settings
+            elif keyword in ("Hide", "Show"):
+                visible = keyword == "Show"
+        return visible_before, recorded + (end - starts[-1] if visible else 0.0)
 
 
 def plan_stills(
@@ -128,29 +146,54 @@ def running_command(vhs_pid: int, proc: Path = Path("/proc")) -> int | None:
     runs, or it cannot be told (no ``/proc``, the shell not found). The shell is the
     child of VHS's ttyd.
     """
-    parents: dict[int, int] = {}
-    names: dict[int, str] = {}
-    stats: dict[int, list[str]] = {}
-    for entry in proc.glob("[0-9]*/stat"):
-        try:
-            text = entry.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        name_end = text.rfind(")")
-        fields = text[name_end + 2 :].split()
-        pid = int(entry.parent.name)
-        names[pid], parents[pid], stats[pid] = text[text.find("(") + 1 : name_end], int(fields[1]), fields
-    ttyd = next(
-        (pid for pid, name in names.items() if name == "ttyd" and _descends(pid, vhs_pid, parents)), None
-    )
-    shell = next((pid for pid, parent in parents.items() if parent == ttyd), None)
+    processes = _Processes.read(proc)
+    shell = processes.shell_under(vhs_pid)
     if shell is None:
         return None
     # After the name: state, ppid, pgrp, session, tty_nr, tpgid.
-    group, foreground = int(stats[shell][2]), int(stats[shell][5])
+    stat = processes.stats[shell]
+    group, foreground = int(stat[2]), int(stat[5])
     if foreground in (group, -1) or not _line_mode(proc / str(shell) / "fd" / "0"):
         return None
     return foreground
+
+
+@dataclass(frozen=True)
+class _Processes:
+    """The processes in ``/proc``: parent, name and ``stat`` fields after the name, by pid."""
+
+    parents: dict[int, int]
+    names: dict[int, str]
+    stats: dict[int, list[str]]
+
+    @classmethod
+    def read(cls, proc: Path) -> _Processes:
+        processes = cls({}, {}, {})
+        for entry in proc.glob("[0-9]*/stat"):
+            try:
+                text = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            name_end = text.rfind(")")
+            fields = text[name_end + 2 :].split()
+            pid = int(entry.parent.name)
+            processes.names[pid], processes.parents[pid] = text[text.find("(") + 1 : name_end], int(fields[1])
+            processes.stats[pid] = fields
+        return processes
+
+    def shell_under(self, vhs_pid: int) -> int | None:
+        """The shell VHS records: the child of the ``ttyd`` that VHS started."""
+        ttyd = next(
+            (pid for pid, name in self.names.items() if name == "ttyd" and vhs_pid in self._lineage(pid)),
+            None,
+        )
+        return next((pid for pid, parent in self.parents.items() if parent == ttyd), None)
+
+    def _lineage(self, pid: int) -> Iterator[int]:
+        """``pid`` and its ancestors, up to (not including) init."""
+        while pid > 1:
+            yield pid
+            pid = self.parents.get(pid, 0)
 
 
 def _line_mode(tty: Path) -> bool:
@@ -164,14 +207,6 @@ def _line_mode(tty: Path) -> bool:
         return False
     finally:
         os.close(fd)
-
-
-def _descends(pid: int, ancestor: int, parents: Mapping[int, int]) -> bool:
-    while pid > 1:
-        if pid == ancestor:
-            return True
-        pid = parents.get(pid, 0)
-    return False
 
 
 class JobWatch:
