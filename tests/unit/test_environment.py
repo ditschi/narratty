@@ -10,10 +10,12 @@ from typing import Any
 
 import pytest
 
-from narratty.env_provide import provide
+from narratty.env_provide import Provision, provide
 from narratty.environment import (
+    EngineClient,
     EnvironmentOptions,
     ImageInfo,
+    Launch,
     Session,
     agent_dir,
     check_policy,
@@ -94,12 +96,12 @@ def test_inspect_pulls_missing_images() -> None:
             engine.replies = {("docker", "image", "inspect"): (0, json.dumps([IMAGE]))}
         return engine(argv)
 
-    info = inspect_image("docker", "acme/dev:1", run=run)
+    info = inspect_image(EngineClient("docker", run), "acme/dev:1")
     assert engine.called("docker", "pull") == [["docker", "pull", "acme/dev:1"]]
     assert info == ImageInfo("acme/dev:1", info.id, "arm64", "dev", {"PATH": "/usr/bin", "HOME": "/home/dev"})
     assert info.id != IMAGE["Id"], "keyed by content, not by the (attestation-dependent) Id"
     rebuilt = FakeEngine({("docker", "image", "inspect"): (0, json.dumps([{**IMAGE, "Id": "sha256:other"}]))})
-    assert inspect_image("docker", "acme/dev:1", run=rebuilt).id == info.id
+    assert inspect_image(EngineClient("docker", rebuilt), "acme/dev:1").id == info.id
     assert info.home == "/home/dev"
     assert ImageInfo("x", "i", "amd64").home == "/root"
     assert ImageInfo("x", "i", "amd64", user="1000").home == "/"
@@ -110,7 +112,7 @@ def test_inspect_rejects_other_architectures() -> None:
         {("docker", "image", "inspect"): (0, json.dumps([{**IMAGE, "Architecture": "s390x"}]))}
     )
     with pytest.raises(UsageError, match="s390x"):
-        inspect_image("docker", "x", run=engine)
+        inspect_image(EngineClient("docker", engine), "x")
 
 
 def test_agent_is_extracted_once_per_image(tmp_path: Path) -> None:
@@ -122,14 +124,14 @@ def test_agent_is_extracted_once_per_image(tmp_path: Path) -> None:
             (Path(argv[3]) / "amd64" / "narratty-agent").write_text("", encoding="utf-8")
         return engine(argv)
 
-    first = agent_dir("docker", "narratty:1", "amd64", cache=tmp_path, run=run, env={})
+    first = agent_dir(EngineClient("docker", run), "narratty:1", "amd64", cache=tmp_path, env={})
     assert first == tmp_path / "agent" / "0123456789abcdef" / "amd64"
     assert engine.called("docker", "cp")[0][2].endswith(":/opt/narratty/agent/.")
     assert len(engine.called("docker", "rm")) == 1
-    agent_dir("docker", "narratty:1", "amd64", cache=tmp_path, run=run, env={})
+    agent_dir(EngineClient("docker", run), "narratty:1", "amd64", cache=tmp_path, env={})
     assert len(engine.called("docker", "cp")) == 1, "cached"
     with pytest.raises(MissingDependencyError, match="arm64"):
-        agent_dir("docker", "narratty:1", "arm64", cache=tmp_path, run=run, env={})
+        agent_dir(EngineClient("docker", run), "narratty:1", "arm64", cache=tmp_path, env={})
 
 
 def test_agent_dir_override(tmp_path: Path) -> None:
@@ -137,7 +139,10 @@ def test_agent_dir_override(tmp_path: Path) -> None:
     (tmp_path / "amd64" / "narratty-agent").write_text("", encoding="utf-8")
     engine = FakeEngine()
     env = {"NARRATTY_AGENT_DIR": str(tmp_path)}
-    assert agent_dir("docker", "img", "amd64", cache=tmp_path, run=engine, env=env) == tmp_path / "amd64"
+    assert (
+        agent_dir(EngineClient("docker", engine), "img", "amd64", cache=tmp_path, env=env)
+        == tmp_path / "amd64"
+    )
     assert engine.calls == []
 
 
@@ -160,14 +165,15 @@ def _provide(
     with provide(
         spec.environment,
         spec,
-        spec_dir=tmp_path,
-        sandbox=spec.sandbox,
-        workspace=workspace,
-        engine="docker",
-        narratty_image="narratty:1",
-        with_agent=with_agent,
-        keep=keep,
-        run=engine,
+        provision=Provision(
+            tmp_path,
+            spec.sandbox,
+            workspace,
+            narratty_image="narratty:1",
+            with_agent=with_agent,
+            launch=Launch(keep=keep),
+        ),
+        client=EngineClient("docker", engine),
     ) as session:
         during = list(engine.calls)
     return session, during
@@ -244,13 +250,14 @@ def test_agent_that_does_not_start(tmp_path: Path, image_engine: FakeEngine) -> 
         provide(
             spec.environment,
             spec,
-            spec_dir=tmp_path,
-            sandbox=Sandbox(),
-            workspace=PreparedWorkspace(tmp_path, "rw", tmp_path),
-            engine="docker",
-            narratty_image="n",
-            with_agent=True,
-            run=run,
+            provision=Provision(
+                tmp_path,
+                Sandbox(),
+                PreparedWorkspace(tmp_path, "rw", tmp_path),
+                narratty_image="n",
+                with_agent=True,
+            ),
+            client=EngineClient("docker", run),
         ),
     ):
         pass
@@ -276,13 +283,14 @@ def test_allowlist_network_for_the_environment(
     with provide(
         spec.environment,
         spec,
-        spec_dir=tmp_path,
-        sandbox=sandbox,
-        workspace=PreparedWorkspace(tmp_path, "rw", tmp_path),
-        engine="docker",
-        narratty_image="narratty:1",
-        with_agent=False,
-        run=image_engine,
+        provision=Provision(
+            tmp_path,
+            sandbox,
+            PreparedWorkspace(tmp_path, "rw", tmp_path),
+            narratty_image="narratty:1",
+            with_agent=False,
+        ),
+        client=EngineClient("docker", image_engine),
     ):
         pass
     run = image_engine.called("docker", "run")[0]
@@ -303,9 +311,11 @@ def test_toolkit_is_mounted_and_put_first_on_path(tmp_path: Path, image_engine: 
     assert spec.environment is not None
     workspace = PreparedWorkspace(tmp_path, "rw", tmp_path)
     with provide(
-        spec.environment, spec, spec_dir=tmp_path, sandbox=spec.sandbox, workspace=workspace,
-        engine="docker", narratty_image="narratty:1", with_agent=False, run=run,
-    ):  # fmt: skip
+        spec.environment,
+        spec,
+        provision=Provision(tmp_path, spec.sandbox, workspace, narratty_image="narratty:1", with_agent=False),
+        client=EngineClient("docker", run),
+    ):
         pass
     started = image_engine.called("docker", "run", "--detach")[0]
     assert any(volume.endswith(":/.narratty/toolkit:ro") for volume in _volume_flags(started))
@@ -391,9 +401,13 @@ def test_compose_service_runs_from_the_workspace_copy(tmp_path: Path, image_engi
     spec, workspace = _compose_spec(tmp_path, toolkit="off")
     assert spec.environment is not None
     with provide(
-        spec.environment, spec, spec_dir=tmp_path / "src", sandbox=spec.sandbox, workspace=workspace,
-        engine="docker", narratty_image="narratty:1", with_agent=True, run=run,
-    ) as session:  # fmt: skip
+        spec.environment,
+        spec,
+        provision=Provision(
+            tmp_path / "src", spec.sandbox, workspace, narratty_image="narratty:1", with_agent=True
+        ),
+        client=EngineClient("docker", run),
+    ) as session:
         assert session.container == "c0ffee"
         assert session.recorder_flags() == ([f"{session.volume}:/run/narratty"], None)
     up = next(call for call in engine.calls if "up" in call)
@@ -416,9 +430,13 @@ def test_compose_layered_image_is_used(tmp_path: Path, monkeypatch: pytest.Monke
     spec, workspace = _compose_spec(tmp_path, toolkit="off", packages=["jq"])
     assert spec.environment is not None
     with provide(
-        spec.environment, spec, spec_dir=tmp_path / "src", sandbox=spec.sandbox, workspace=workspace,
-        engine="docker", narratty_image="narratty:1", with_agent=False, run=run,
-    ):  # fmt: skip
+        spec.environment,
+        spec,
+        provision=Provision(
+            tmp_path / "src", spec.sandbox, workspace, narratty_image="narratty:1", with_agent=False
+        ),
+        client=EngineClient("docker", run),
+    ):
         pass
     service = overrides[0]["services"]["dev"]
     assert (service["image"], service["pull_policy"]) == ("narratty-env:123", "never")
@@ -432,10 +450,17 @@ def test_compose_errors(tmp_path: Path) -> None:
     with pytest.raises(UsageError, match="outside the workspace"):
         compose_files(spec.environment, tmp_path, workspace)
     run, _ = _compose_run(_compose_engine(), {"services": {"db": {"image": "postgres"}}})
-    with pytest.raises(UsageError, match="no service 'dev'"), provide(
-        spec.environment, spec, spec_dir=tmp_path / "src", sandbox=spec.sandbox, workspace=workspace,
-        engine="docker", narratty_image="narratty:1", with_agent=False, run=run,
-    ):  # fmt: skip
+    with (
+        pytest.raises(UsageError, match="no service 'dev'"),
+        provide(
+            spec.environment,
+            spec,
+            provision=Provision(
+                tmp_path / "src", spec.sandbox, workspace, narratty_image="narratty:1", with_agent=False
+            ),
+            client=EngineClient("docker", run),
+        ),
+    ):
         pass
 
 
@@ -462,10 +487,17 @@ def _attach(tmp_path: Path, engine: FakeEngine, *, with_agent: bool, user: str =
     )
     assert spec.environment is not None
     with provide(
-        spec.environment, spec, spec_dir=tmp_path, sandbox=spec.sandbox,
-        workspace=PreparedWorkspace(tmp_path, "rw", tmp_path), engine="docker",
-        narratty_image="narratty:1", with_agent=with_agent, run=engine,
-    ) as session:  # fmt: skip
+        spec.environment,
+        spec,
+        provision=Provision(
+            tmp_path,
+            spec.sandbox,
+            PreparedWorkspace(tmp_path, "rw", tmp_path),
+            narratty_image="narratty:1",
+            with_agent=with_agent,
+        ),
+        client=EngineClient("docker", engine),
+    ) as session:
         return session
 
 
@@ -525,15 +557,15 @@ def test_running_and_down_find_kept_environments(tmp_path: Path) -> None:
     }
     (tmp_path / "snap").mkdir()
     engine = FakeEngine({("docker", "ps"): (0, "abc\n"), ("docker", "inspect"): (0, json.dumps(labels))})
-    found = running("docker", spec_path, run=engine)
+    found = running(EngineClient("docker", engine), spec_path)
     assert found is not None
     session, workspace = found
     assert (session.container, session.workdir, session.volume, workspace) == (
         "abc", "/work", "narratty-env-x-run", tmp_path / "ws"
     )  # fmt: skip
     assert engine.calls[0][-1] == f"label=narratty.spec={spec_key(spec_path)}"
-    assert down("docker", spec_path, run=engine) == 1
+    assert down(EngineClient("docker", engine), spec_path) == 1
     assert ["docker", "rm", "--force", "abc"] in engine.calls
     assert ["docker", "volume", "rm", "--force", "narratty-env-x-run"] in engine.calls
     assert not (tmp_path / "snap").exists()
-    assert running("docker", spec_path, run=FakeEngine({("docker", "ps"): (0, "")})) is None
+    assert running(EngineClient("docker", FakeEngine({("docker", "ps"): (0, "")})), spec_path) is None

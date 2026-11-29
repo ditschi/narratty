@@ -200,7 +200,7 @@ def build_command(
 ) -> None:
     """Build the narrated video (or asciicast)."""
     from narratty.cli.progress import exit_if_delegated, progress
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.paths import host_path
     from narratty.ui.console import err, out
 
@@ -227,11 +227,13 @@ def build_command(
             spec,
             runtime=runtime,
             image=image,
-            output=job.default_output(),
-            work_dir=work_dir,
-            extra_args=job.container_args(),
-            sandbox=request,
-            ignore_exit=ignore_exit,
+            options=DelegateOptions(
+                output=job.default_output(),
+                work_dir=work_dir,
+                extra_args=job.container_args(),
+                sandbox=request,
+                ignore_exit=ignore_exit,
+            ),
         )
     )
     with progress(spec, "building") as log:

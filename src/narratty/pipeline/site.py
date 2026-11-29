@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from narratty.paths import cache_dir
 from narratty.pipeline.model import Log, Plan, RecordingSite, WorkspaceOptions
 from narratty.spec.model import Run, Spec
-from narratty.workspace import PreparedWorkspace, prepare_workspace
+from narratty.workspace import PreparedWorkspace, WorkspaceRules, prepare_workspace
 
 if TYPE_CHECKING:
     from narratty.container import SandboxRequest
@@ -49,14 +49,17 @@ def workspace_for(
         return nullcontext(PreparedWorkspace(path, "rw", path))
     spec = planned.spec
     in_container = _environment(spec, sandbox) is not None  # ro is enforced there
-    return prepare_workspace(
-        planned.workspace_source,
-        options.mode or spec.workspace.mode,
-        scratch=cache_dir() / "workspaces",
+    rules = WorkspaceRules(
         include_uncommitted=spec.workspace.include_uncommitted,
         allow_dirty=options.allow_dirty,
         keep=options.keep,
         in_container=in_container,
+    )
+    return prepare_workspace(
+        planned.workspace_source,
+        options.mode or spec.workspace.mode,
+        scratch=cache_dir() / "workspaces",
+        rules=rules,
         log=log,
     )
 
@@ -201,12 +204,12 @@ def environment_bridge(
         yield None
         return
     from narratty.container import SandboxRequest, approved_sandbox, image_ref
-    from narratty.env_provide import provide
-    from narratty.environment import running
+    from narratty.env_provide import Provision, provide
+    from narratty.environment import EngineClient, Launch, running
     from narratty.runtime import container_engine
 
-    engine = container_engine()
-    if (kept := running(engine, planned.spec_path)) is not None:
+    client = EngineClient(container_engine(), log=log)
+    if (kept := running(client, planned.spec_path)) is not None:
         if log:
             log(f"using the environment {kept[0].container} from `narratty env up`")
         yield kept[0].exec_bridge()
@@ -217,19 +220,15 @@ def environment_bridge(
         )
     request = request or SandboxRequest()
     sandbox = approved_sandbox(planned.spec_path, planned.spec, request)
-    with provide(
-        environment,
-        planned.spec,
-        spec_dir=planned.spec_path.resolve().parent,
-        sandbox=sandbox,
-        workspace=workspace,
-        engine=engine,
+    provision = Provision(
+        planned.spec_path.resolve().parent,
+        sandbox,
+        workspace,
         narratty_image=image_ref(),
         with_agent=False,
-        keep=request.environment.keep,
-        rebuild=request.environment.rebuild,
-        log=log,
-    ) as session:
+        launch=Launch(keep=request.environment.keep, rebuild=request.environment.rebuild),
+    )
+    with provide(environment, planned.spec, provision=provision, client=client) as session:
         yield session.exec_bridge()
 
 

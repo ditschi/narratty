@@ -37,7 +37,7 @@ def check_command(
     codes and output (expect_output, the output shown in Markdown console blocks)."""
     from narratty.build import check
     from narratty.cli.progress import exit_if_delegated, progress
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.ui.console import err
 
     _ = offline  # no narration is synthesized; accepted like the other commands that run the demo
@@ -48,11 +48,13 @@ def check_command(
             spec,
             runtime=runtime,
             image=image,
-            work_dir=work_dir,
-            extra_args=["--ignore-exit"] if ignore_exit else [],
-            sandbox=request,
-            ignore_exit=ignore_exit,
-            voice=False,
+            options=DelegateOptions(
+                work_dir=work_dir,
+                extra_args=["--ignore-exit"] if ignore_exit else [],
+                sandbox=request,
+                ignore_exit=ignore_exit,
+                voice=False,
+            ),
         )
     )
     with progress(spec, "checking") as log:

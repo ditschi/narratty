@@ -11,26 +11,23 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import tempfile
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from narratty.env_container import exec_user
 from narratty.environment import (
-    AGENT,
     AGENT_DIR,
     RUN_DIR,
-    SOCKET,
-    Engine,
-    Log,
+    AgentServer,
+    EngineClient,
     Mounts,
     Session,
-    _check,
-    _engine,
-    create_run_volume,
     inspect_image,
     serve_agent,
 )
@@ -38,6 +35,7 @@ from narratty.errors import NarrattyError, UsageError
 from narratty.spec.model import Environment
 
 if TYPE_CHECKING:
+    from narratty.env_provide import Provision
     from narratty.workspace import PreparedWorkspace
 
 
@@ -99,87 +97,107 @@ def override(
     return top
 
 
-def _service_image(
-    base: list[str], service: str, config: dict[str, Any], project: str, *, rebuild: bool, run: Engine
-) -> str:
+@dataclass(frozen=True)
+class _Project:
+    """A Compose project, the ``compose`` command line addressing it, and narratty's service."""
+
+    name: str
+    base: list[str]
+    service: str
+    client: EngineClient
+
+    def run(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        """``compose ARGS`` for this project."""
+        return self.client.run([*self.base, *args])
+
+    def check(self, args: Sequence[str], what: str) -> subprocess.CompletedProcess[str]:
+        """``compose ARGS`` for this project; fails with ``what`` when it fails."""
+        return self.client.check([*self.base, *args], what)
+
+
+def _project(environment: Environment, provision: Provision, client: EngineClient) -> _Project:
+    """The project of the Compose files in the workspace, named for this run (or ``env up``)."""
+    assert environment.compose is not None  # noqa: S101
+    files = compose_files(environment, provision.spec_dir, provision.workspace)
+    name = provision.launch.name or f"narratty-{uuid.uuid4().hex[:12]}"
+    base = [client.engine, "compose", "--project-name", name]
+    base += ["--project-directory", str(files[0].parent)]
+    for file in files:
+        base += ["--file", str(file)]
+    return _Project(name, base, environment.compose.service, client)
+
+
+def _service_entry(project: _Project, environment: Environment) -> dict[str, Any]:
+    """The service's entry in the resolved Compose file."""
+    config = json.loads(project.check(["config", "--format", "json"], "reading the Compose file").stdout)
+    services = config.get("services") or {}
+    if project.service not in services:
+        assert environment.compose is not None  # noqa: S101
+        raise UsageError(f"the Compose file {environment.compose.file} has no service {project.service!r}")
+    return dict(services[project.service])
+
+
+def _service_image(project: _Project, entry: dict[str, Any], *, rebuild: bool) -> str:
     """The service's image, built first when the Compose file builds it."""
-    entry = config["services"][service]
+    service = project.service
     if "build" in entry:
-        _check(run([*base, "build", *(["--no-cache"] if rebuild else []), service]), f"building {service}")
-        return str(entry.get("image") or f"{project}-{service}")
+        project.check(["build", *(["--no-cache"] if rebuild else []), service], f"building {service}")
+        return str(entry.get("image") or f"{project.name}-{service}")
     if not entry.get("image"):
         raise UsageError(f"the Compose service {service} has neither image nor build")
     return str(entry["image"])
 
 
-def _up(base: list[str], override_file: Path, service: str, *, rebuild: bool, run: Engine) -> str:
+def _up(project: _Project, override_file: Path, *, rebuild: bool) -> str:
     """Start the project; returns the service's container."""
+    service = project.service
     build = ["--build"] if rebuild else []
-    up = run([*base, "--file", str(override_file), "up", "--detach", "--wait", *build, service])
+    up = project.run(["--file", str(override_file), "up", "--detach", "--wait", *build, service])
     if up.returncode != 0:
         output = (up.stderr or up.stdout).strip()
         raise NarrattyError(f"starting the Compose service {service} failed: {output}")
-    found = _check(run([*base, "ps", "--quiet", service]), "finding the service")
+    found = project.check(["ps", "--quiet", service], "finding the service")
     container = next(iter(found.stdout.split()), "")
     if not container:
         raise NarrattyError(f"the Compose service {service} is not running")
     return container
 
 
+def _mounts(environment: Environment, provision: Provision) -> Mounts:
+    """The service's environment (the sandbox's, then the environment's) and narratty's labels."""
+    from narratty.sandbox import ContainerAccess
+
+    env = {**provision.sandbox.env, **environment.env}
+    return Mounts(ContainerAccess(env=env), labels=dict(provision.launch.labels or {}))
+
+
 @contextmanager
 def start_compose(
     environment: Environment,
-    *,
-    spec_dir: Path,
-    workspace: PreparedWorkspace,
-    engine: str,
-    mounts: Mounts,
+    provision: Provision,
+    client: EngineClient,
     agent_for: Callable[[str], Path | None],
-    name: str | None = None,
-    keep: bool = False,
-    rebuild: bool = False,
-    run: Engine = _engine,
-    log: Log | None = None,
 ) -> Iterator[Session]:
     """Start the Compose project and reach the shell of ``environment.compose.service``."""
-    from narratty.env_image import build_layer
+    from narratty.env_image import layered_tag
     from narratty.environment import add_toolkit
-    from narratty.paths import cache_dir
 
-    assert environment.compose is not None  # noqa: S101
-    service = environment.compose.service
-    files = compose_files(environment, spec_dir, workspace)
-    project = name or f"narratty-{uuid.uuid4().hex[:12]}"
-    base = [engine, "compose", "--project-name", project]
-    base += ["--project-directory", str(files[0].parent)]
-    for file in files:
-        base += ["--file", str(file)]
-    config = json.loads(_check(run([*base, "config", "--format", "json"]), "reading the Compose file").stdout)
-    if service not in (config.get("services") or {}):
-        raise UsageError(f"the Compose file {environment.compose.file} has no service {service!r}")
-
+    launch = provision.launch
+    project = _project(environment, provision, client)
+    entry = _service_entry(project, environment)
+    mounts = _mounts(environment, provision)
     with ExitStack() as cleanup:
         tmp = Path(tempfile.mkdtemp(prefix="narratty-compose-"))
         cleanup.callback(shutil.rmtree, tmp, ignore_errors=True)
-        if not keep:
-            cleanup.callback(run, [*base, "down", "--volumes", "--remove-orphans", "--rmi", "local"])
-        ref = _service_image(base, service, config, project, rebuild=rebuild, run=run)
-        image = inspect_image(engine, ref, run=run, log=log)
-        layer = None
-        if environment.layered:
-            layer = build_layer(
-                environment, ref, image.id, image.user,
-                engine=engine, cache=cache_dir(), run=run, rebuild=rebuild, log=log,
-            )  # fmt: skip
+        if not launch.keep:
+            cleanup.callback(project.run, ["down", "--volumes", "--remove-orphans", "--rmi", "local"])
+        ref = _service_image(project, entry, rebuild=launch.rebuild)
+        image = inspect_image(client, ref)
+        layer = layered_tag(environment, image, client, rebuild=launch.rebuild)
         mounts.agent = agent_for(image.architecture)
-        if mounts.agent is not None:
-            mounts.volume = f"{project}-run"
-            mounts.labels["narratty.volume"] = mounts.volume
-            create_run_volume(engine, mounts.volume, run)
-            if not keep:
-                cleanup.callback(run, [engine, "volume", "rm", "--force", mounts.volume])
-        add_toolkit(environment, image, mounts, engine=engine, run=run, log=log)
-        user = exec_user(environment.user, engine)
+        mounts.open_run_volume(project.name, client, cleanup, keep=launch.keep)
+        add_toolkit(environment, image, mounts, client)
+        user = exec_user(environment, client)
         labels = {
             **mounts.labels,
             "narratty.environment": "1",
@@ -187,12 +205,13 @@ def start_compose(
             "narratty.user": user or "",
         }
         extra = tmp / "narratty.override.json"
-        extra.write_text(json.dumps(override(service, image=layer, mounts=mounts, labels=labels)), "utf-8")
-        if log:
-            log(f"starting the Compose service {service}")
-        container = _up(base, extra, service, rebuild=rebuild, run=run)
+        extra.write_text(
+            json.dumps(override(project.service, image=layer, mounts=mounts, labels=labels)), "utf-8"
+        )
+        client.say(f"starting the Compose service {project.service}")
+        container = _up(project, extra, rebuild=launch.rebuild)
         if mounts.agent is not None:
-            serve_agent(engine, container, AGENT, SOCKET, environment.workdir, user=user, run=run)
-        yield Session(engine, container, environment.workdir, mounts.volume, user=user)
-        if keep and log:
-            log(f"kept the Compose project {project}; remove it with `narratty env down`")
+            serve_agent(client, AgentServer(container, environment.workdir, user=user))
+        yield Session(client.engine, container, environment.workdir, mounts.volume, user=user)
+        if launch.keep:
+            client.say(f"kept the Compose project {project.name}; remove it with `narratty env down`")

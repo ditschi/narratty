@@ -23,14 +23,14 @@ def tape_command(
 ) -> None:
     """Print the VHS tape narratty would record (useful for debugging)."""
     from narratty.build import default_output, plan
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.end_card import container_flag
     from narratty.render.tape import generate_tape
     from narratty.ui.console import err
 
     extra = ["--output", str(output)] if output else []
     extra.append(container_flag(spec, end_card))
-    code = delegate("tape", spec, runtime=runtime, image=image, extra_args=extra)
+    code = delegate("tape", spec, runtime=runtime, image=image, options=DelegateOptions(extra_args=extra))
     if code is not None:
         raise typer.Exit(code)
     with err.status("synthesizing narration"):

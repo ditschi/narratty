@@ -32,7 +32,7 @@ from narratty.runtime import Runtime, release_tag
 if TYPE_CHECKING:
     from narratty.build import WorkspaceOptions
     from narratty.environment import EnvironmentOptions, Session
-    from narratty.spec.model import Sandbox, Spec
+    from narratty.spec.model import Sandbox, Spec, TtsConfig
 
 IMAGE_REPOSITORY = "ghcr.io/ditschi/narratty"
 Runner = Callable[[Sequence[str]], int]
@@ -80,6 +80,28 @@ class ContainerSpec:
     hostname: str | None = None
     name: str | None = None
 
+    def process_flags(self) -> list[str]:
+        """Terminal, groups, host name, container name and entrypoint."""
+        flags = ["--tty"] if self.tty else []
+        for group in self.groups:
+            flags += ["--group-add", group]
+        if self.interactive:
+            flags += ["--interactive"]
+        if self.hostname:
+            flags += ["--hostname", self.hostname]
+        if self.name:
+            flags += ["--name", self.name]
+        if self.entrypoint:
+            flags += ["--entrypoint", self.entrypoint]
+        return flags
+
+    def data_flags(self) -> list[str]:
+        """Mounts, volumes and environment variables."""
+        flags = [flag for mount in self.mounts for flag in ("--volume", mount.flag())]
+        flags += [flag for volume in self.volumes for flag in ("--volume", volume)]
+        flags += [flag for key, value in sorted(self.env.items()) for flag in ("--env", f"{key}={value}")]
+        return flags
+
 
 def _user_flags(engine: Runtime) -> list[str]:
     if engine is Runtime.PODMAN:
@@ -100,25 +122,9 @@ def run_argv(spec: ContainerSpec) -> list[str]:
         "--shm-size", "1g",
         "--workdir", "/work",
         *_user_flags(spec.engine),
+        *spec.process_flags(),
+        *spec.data_flags(),
     ]  # fmt: skip
-    if spec.tty:
-        argv += ["--tty"]
-    for group in spec.groups:
-        argv += ["--group-add", group]
-    if spec.interactive:
-        argv += ["--interactive"]
-    if spec.hostname:
-        argv += ["--hostname", spec.hostname]
-    if spec.name:
-        argv += ["--name", spec.name]
-    if spec.entrypoint:
-        argv += ["--entrypoint", spec.entrypoint]
-    for mount in spec.mounts:
-        argv += ["--volume", mount.flag()]
-    for volume in spec.volumes:
-        argv += ["--volume", volume]
-    for key, value in sorted(spec.env.items()):
-        argv += ["--env", f"{key}={value}"]
     return [*argv, spec.image, *spec.args]
 
 
@@ -197,7 +203,7 @@ def approved_sandbox(spec_file: Path, spec: Spec, request: SandboxRequest) -> Sa
     from narratty.env_provide import grants
     from narratty.environment import check_policy as check_environment_policy
     from narratty.environment import resolve
-    from narratty.sandbox import apply_overrides, check_policy, ensure_consent, load_policy
+    from narratty.sandbox import Approval, apply_overrides, check_policy, ensure_consent, load_policy
 
     sandbox = apply_overrides(spec.sandbox, network=request.network, allow_hosts=request.allow_hosts)
     policy = load_policy()
@@ -209,12 +215,35 @@ def approved_sandbox(spec_file: Path, spec: Spec, request: SandboxRequest) -> Sa
     ensure_consent(
         spec_file,
         sandbox,
-        assume_yes=request.assume_yes,
-        interactive=sys.stdin.isatty(),
-        confirm=lambda question: typer.confirm(question, default=False, err=True),
+        approval=Approval(
+            assume_yes=request.assume_yes,
+            interactive=sys.stdin.isatty(),
+            confirm=lambda question: typer.confirm(question, default=False, err=True),
+        ),
         extra=grants(environment) if environment is not None else (),
     )
     return sandbox
+
+
+@dataclass(frozen=True)
+class DelegateOptions:
+    """What a delegated command gets besides the spec: its output, arguments and sandbox.
+
+    ``sandbox`` is given for commands that run the demo; they get the prepared
+    workspace and the spec's sandbox permissions. In a project environment the host
+    checks the exit codes afterwards (``ignore_exit`` as for ``build``). ``voice``: the
+    command synthesizes narration, so the voice is downloaded first.
+    """
+
+    output: Path | None = None
+    work_dir: Path | None = None
+    extra_args: Sequence[str] = ()
+    sandbox: SandboxRequest | None = None
+    ignore_exit: bool = False
+    voice: bool = True
+
+
+NO_OPTIONS = DelegateOptions()
 
 
 def delegate(
@@ -223,21 +252,12 @@ def delegate(
     *,
     runtime: Runtime,
     image: str | None = None,
-    output: Path | None = None,
-    work_dir: Path | None = None,
-    extra_args: Sequence[str] = (),
-    sandbox: SandboxRequest | None = None,
-    ignore_exit: bool = False,
+    options: DelegateOptions = NO_OPTIONS,
     runner: Runner | None = None,
-    voice: bool = True,
 ) -> int | None:
     """Run ``narratty <command>`` in a container when ``runtime`` resolves to one.
 
-    ``sandbox`` is given for commands that run the demo; they get the prepared
-    workspace and the spec's sandbox permissions. In a project environment the host
-    checks the exit codes afterwards (``ignore_exit`` as for ``build``). ``voice``: the
-    command synthesizes narration, so the voice is downloaded first. Returns the
-    container's exit code, or None when the command should run natively.
+    Returns the container's exit code, or None when the command should run natively.
     """
     from narratty.doctor import CONTAINER_TOOLS
     from narratty.errors import MissingDependencyError
@@ -253,21 +273,22 @@ def delegate(
             f"{tool.name} is not installed", hint=f"{tool.install_hint}, or use --runtime native."
         )
     spec = load_spec(spec_path)  # fail fast on the host, with host paths in the messages
-    if voice and "--draft" not in extra_args:
-        _ensure_voice(spec.tts.provider, spec.tts.voice)
+    if options.voice and "--draft" not in options.extra_args:
+        _ensure_voice(spec.tts)
     chosen_image = image_ref(override=image)
     ensure_image(resolved.runtime, chosen_image)
     warn_image_version(resolved.runtime, chosen_image)
-    base = _Invocation(command, spec_path.resolve(), resolved.runtime, chosen_image, extra_args)
+    base = _Invocation(command, spec_path.resolve(), resolved.runtime, chosen_image)
+    base.add_args(options.extra_args)
     try:
         base.use_compiled_spec()
-        if output is not None:
-            base.add_output(output)
-        if work_dir is not None:
-            base.add_work_dir(work_dir)
-        if sandbox is None:
+        if options.output is not None:
+            base.add_output(options.output)
+        if options.work_dir is not None:
+            base.add_work_dir(options.work_dir)
+        if options.sandbox is None:
             return run(base.container(), runner=runner)
-        return _run_demo(base, spec, sandbox, runner, _ExitCheck(output, ignore_exit))
+        return _run_demo(base, spec, options, runner)
     finally:
         if base.compiled is not None:  # it holds hidden commands, which may set secrets
             base.compiled.unlink(missing_ok=True)
@@ -336,14 +357,29 @@ def _image_version(engine: Runtime, image: str) -> str:
     if not image_id:
         return ""
     store = cache_dir() / "image-versions.json"
+    known = _read_versions(store)
+    if isinstance(known.get(image_id), str):
+        return str(known[image_id])
+    version = _ask_version(engine, image)
+    if version:
+        known[image_id] = version
+        with contextlib.suppress(OSError):
+            store.parent.mkdir(parents=True, exist_ok=True)
+            store.write_text(json.dumps(known, indent=1, sort_keys=True), encoding="utf-8")
+    return version
+
+
+def _read_versions(store: Path) -> dict[str, object]:
+    """The remembered versions by image id; empty when the file is missing or broken."""
     try:
         known = json.loads(store.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        known = {}
-    if not isinstance(known, dict):
-        known = {}
-    if isinstance(known.get(image_id), str):
-        return str(known[image_id])
+        return {}
+    return known if isinstance(known, dict) else {}
+
+
+def _ask_version(engine: Runtime, image: str) -> str:
+    """The version ``image --version`` reports ("" when it is no narratty)."""
     try:
         result = subprocess.run(  # noqa: S603
             [engine.value, "run", "--rm", "--network", "none", image, "--version"],
@@ -354,33 +390,26 @@ def _image_version(engine: Runtime, image: str) -> str:
         )
     except (OSError, subprocess.SubprocessError):
         return ""
-    words = result.stdout.split()
-    if result.returncode != 0 or len(words) != 2 or words[0] != "narratty":
-        return ""
-    known[image_id] = words[1]
-    try:
-        store.parent.mkdir(parents=True, exist_ok=True)
-        store.write_text(json.dumps(known, indent=1, sort_keys=True), encoding="utf-8")
-    except OSError:
-        pass
-    return words[1]
+    match result.stdout.split() if result.returncode == 0 else []:
+        case ["narratty", version]:
+            return version
+        case _:
+            return ""
 
 
-def _ensure_voice(provider_name: str, voice: str) -> None:
+def _ensure_voice(tts: TtsConfig) -> None:
     from narratty.paths import data_dir
     from narratty.tts.registry import get_provider
 
-    provider = get_provider(provider_name, data_dir())
-    if not provider.is_installed(voice):
-        provider.install(voice)  # the container has no network
+    provider = get_provider(tts.provider, data_dir())
+    if not provider.is_installed(tts.voice):
+        provider.install(tts.voice)  # the container has no network
 
 
 class _Invocation:
     """Collects mounts, environment and arguments for one container run."""
 
-    def __init__(
-        self, command: str, spec_file: Path, engine: Runtime, image: str, extra: Sequence[str]
-    ) -> None:
+    def __init__(self, command: str, spec_file: Path, engine: Runtime, image: str) -> None:
         from narratty.paths import cache_dir, data_dir
         from narratty.spec.loader import is_markdown
         from narratty.tts.lexicon import ENV_OVERRIDE, export_host_entries
@@ -399,7 +428,7 @@ class _Invocation:
         ]
         self.volumes: list[str] = []
         self.groups: list[str] = []
-        self.args = [command, f"/spec/{name}", "--runtime", "native", "--offline", *extra]
+        self.args = [command, f"/spec/{name}", "--runtime", "native", "--offline"]
         self.env = {"NARRATTY_DATA_DIR": "/data", "NARRATTY_CACHE_DIR": "/cache"}
         if not is_markdown(spec_file):  # a doc's compiled spec has other lines than the doc
             self.env[HOST_SPEC_ENV] = f"/spec/{name}={spec_file}"
@@ -421,6 +450,9 @@ class _Invocation:
             # Errors inside name the Markdown line of their scene, which only the host knows.
             if sources := scene_sources(spec.host):
                 self.env[SCENE_SOURCES_ENV] = json.dumps(sources)
+
+    def add_args(self, extra: Sequence[str]) -> None:
+        self.args += extra
 
     def add_output(self, output: Path) -> None:
         output = output.resolve()
@@ -505,40 +537,31 @@ def _image_id(engine: Runtime, image: str) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
-def _run_demo(
-    invocation: _Invocation,
-    spec: Spec,
-    request: SandboxRequest,
-    runner: Runner | None,
-    exits: _ExitCheck | None = None,
-) -> int:
+def _log(message: str) -> None:
+    from narratty.ui.console import err
+
+    err.print(f"[dim]{message}[/]", highlight=False, soft_wrap=True)
+
+
+def _run_demo(invocation: _Invocation, spec: Spec, options: DelegateOptions, runner: Runner | None) -> int:
     from narratty.bridge import BRIDGE_ENV, encode
     from narratty.build import REMOTE_EXIT_LOG_ENV, Plan, remote_exit_log
-    from narratty.env_provide import provide
-    from narratty.environment import resolve, running
+    from narratty.env_provide import Provision, provide
+    from narratty.environment import EngineClient, Launch, resolve, running
     from narratty.paths import cache_dir
-    from narratty.sandbox import allowlist_network, container_access
-    from narratty.ui.console import err
-    from narratty.workspace import prepare_workspace
+    from narratty.workspace import WorkspaceRules, prepare_workspace
 
+    request = options.sandbox
+    assert request is not None  # noqa: S101
+    exits = _ExitCheck(options.output, options.ignore_exit)
     spec_file = invocation.spec_file
     source = Plan.source_of(spec_file, spec)
     _scene_cache_exclusions(invocation, source, spec_file, exits)
     sandbox = approved_sandbox(spec_file, spec, request)
     environment = resolve(spec.environment, request.environment)
     if environment is None:
-        access = container_access(
-            sandbox, spec_dir=spec_file.parent, caches=spec.workspace.caches, cache_root=cache_dir()
-        )
-        invocation.env.update(access.env)
-        invocation.volumes += access.volumes
-        invocation.network = access.network
-        if sandbox.docker:
-            _add_engine(invocation)
+        _apply_sandbox(invocation, spec, sandbox)
     invocation.env["NARRATTY_WORKSPACE"] = CONTAINER_WORKSPACE
-
-    def log(message: str) -> None:
-        err.print(f"[dim]{message}[/]", highlight=False, soft_wrap=True)
 
     def record(session: Session) -> int:
         # The demo runs in the environment; the recorder only reaches its agent.
@@ -551,49 +574,72 @@ def _run_demo(
         invocation.env[REMOTE_EXIT_LOG_ENV] = remote = remote_exit_log()
         code = run(invocation.container(), runner=runner)
         if code == 0:
-            (exits or _ExitCheck()).run(spec, session, remote)
+            exits.run(spec, session, remote)
         return code
 
-    if environment is not None and (kept := running(invocation.engine.value, spec_file)) is not None:
+    client = EngineClient(invocation.engine.value, log=_log)
+    if environment is not None and (kept := running(client, spec_file)) is not None:
         session, path = kept
-        log(f"using the environment {session.container} from `narratty env up`")
+        _log(f"using the environment {session.container} from `narratty env up`")
         invocation.mounts.append(Mount(path, CONTAINER_WORKSPACE))
         return record(session)
-    with prepare_workspace(
-        source,
-        request.workspace.mode or spec.workspace.mode,
-        scratch=cache_dir() / "workspaces",
+    rules = WorkspaceRules(
         include_uncommitted=spec.workspace.include_uncommitted,
         allow_dirty=request.workspace.allow_dirty,
         keep=request.workspace.keep,
         in_container=True,
-        log=log,
+    )
+    mode = request.workspace.mode or spec.workspace.mode
+    with prepare_workspace(
+        source, mode, scratch=cache_dir() / "workspaces", rules=rules, log=_log
     ) as workspace:
         # With the engine, the workspace keeps its host path: bind mounts the demo
         # passes to the engine (`docker run -v .:/app`, Compose volumes) are host paths.
         target = str(workspace.path) if sandbox.docker else CONTAINER_WORKSPACE
         invocation.env["NARRATTY_WORKSPACE"] = target
         invocation.mounts.append(Mount(workspace.path, target, read_only=workspace.read_only))
-        if environment is not None:
-            with provide(
-                environment,
-                spec,
-                spec_dir=spec_file.parent,
-                sandbox=sandbox,
-                workspace=workspace,
-                engine=invocation.engine.value,
-                narratty_image=invocation.image,
-                with_agent=True,
-                keep=request.environment.keep,
-                rebuild=request.environment.rebuild,
-                log=log,
-            ) as session:
-                return record(session)
-        if sandbox.network != "allowlist":
-            return run(invocation.container(), runner=runner)
-        with allowlist_network(invocation.engine.value, invocation.image, sandbox.allow_hosts) as network:
-            invocation.network = network
-            return run(invocation.container(), runner=runner)
+        if environment is None:
+            return _run_in_sandbox(invocation, sandbox, runner)
+        launch = Launch(keep=request.environment.keep, rebuild=request.environment.rebuild)
+        provision = Provision(
+            spec_file.parent,
+            sandbox,
+            workspace,
+            narratty_image=invocation.image,
+            with_agent=True,
+            launch=launch,
+        )
+        with provide(environment, spec, provision=provision, client=client) as session:
+            return record(session)
+
+
+def _apply_sandbox(invocation: _Invocation, spec: Spec, sandbox: Sandbox) -> None:
+    """The sandbox's flags, for a demo that runs in the narratty container itself."""
+    from narratty.paths import cache_dir
+    from narratty.sandbox import container_access
+
+    access = container_access(
+        sandbox, spec_dir=invocation.spec_file.parent, caches=spec.workspace.caches, cache_root=cache_dir()
+    )
+    invocation.env.update(access.env)
+    invocation.volumes += access.volumes
+    invocation.network = access.network
+    if sandbox.docker:
+        _add_engine(invocation)
+
+
+def _run_in_sandbox(invocation: _Invocation, sandbox: Sandbox, runner: Runner | None) -> int:
+    """Run the demo in the narratty container, behind the allowlist network when the sandbox has one."""
+    from narratty.environment import EngineClient
+    from narratty.sandbox import allowlist_network
+
+    if sandbox.network != "allowlist":
+        return run(invocation.container(), runner=runner)
+    with allowlist_network(
+        EngineClient(invocation.engine.value), invocation.image, sandbox.allow_hosts
+    ) as network:
+        invocation.network = network
+        return run(invocation.container(), runner=runner)
 
 
 def _add_engine(invocation: _Invocation) -> None:

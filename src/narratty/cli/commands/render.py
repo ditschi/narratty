@@ -48,7 +48,7 @@ def render_command(
         workspace_for,
     )
     from narratty.cli.progress import exit_if_delegated
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.end_card import container_flag
     from narratty.paths import host_path
     from narratty.ui.console import err
@@ -61,10 +61,12 @@ def render_command(
             spec,
             runtime=runtime,
             image=image,
-            output=video,
-            extra_args=[container_flag(spec, end_card), *(["--ignore-exit"] if ignore_exit else [])],
-            sandbox=request,
-            ignore_exit=ignore_exit,
+            options=DelegateOptions(
+                output=video,
+                extra_args=[container_flag(spec, end_card), *(["--ignore-exit"] if ignore_exit else [])],
+                sandbox=request,
+                ignore_exit=ignore_exit,
+            ),
         )
     )
     with err.status("synthesizing narration"):

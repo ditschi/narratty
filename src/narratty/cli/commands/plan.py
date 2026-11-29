@@ -61,12 +61,11 @@ def plan_command(
 def _delegate(spec: Path, end_card: bool | None, runtime: Runtime, image: str | None) -> None:
     """Plan in a container when ``runtime`` resolves to one, and exit with its code."""
     from narratty.cli.progress import exit_if_delegated
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.end_card import container_flag
 
-    exit_if_delegated(
-        delegate("plan", spec, runtime=runtime, image=image, extra_args=[container_flag(spec, end_card)])
-    )
+    options = DelegateOptions(extra_args=[container_flag(spec, end_card)])
+    exit_if_delegated(delegate("plan", spec, runtime=runtime, image=image, options=options))
 
 
 def _timeline_table(timeline: Timeline) -> Table:

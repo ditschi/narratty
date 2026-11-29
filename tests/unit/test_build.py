@@ -116,7 +116,8 @@ def test_environment_bridge_natively(tmp_path: Path, monkeypatch: pytest.MonkeyP
     from contextlib import contextmanager
 
     from narratty.build import environment_bridge
-    from narratty.environment import Session
+    from narratty.env_provide import Provision
+    from narratty.environment import EngineClient, Session
     from narratty.workspace import PreparedWorkspace
 
     started: list[dict[str, object]] = []
@@ -134,7 +135,9 @@ def test_environment_bridge_natively(tmp_path: Path, monkeypatch: pytest.MonkeyP
     with environment_bridge(_env_plan(tmp_path), workspace, None, logged.append) as bridge:
         assert bridge is not None
         assert bridge[:2] == ["podman", "exec"] and bridge[-1] == "env-1"
-    assert started[0]["with_agent"] is False and started[0]["engine"] == "podman"
+    provision, client = started[0]["provision"], started[0]["client"]
+    assert isinstance(provision, Provision) and isinstance(client, EngineClient)
+    assert provision.with_agent is False and client.engine == "podman"
     assert any("--runtime native" in line and "--no-env" in line for line in logged), (
         "a native run says why it still starts a container"
     )

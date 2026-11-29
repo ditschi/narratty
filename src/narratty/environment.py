@@ -22,9 +22,9 @@ import json
 import os
 import subprocess
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -56,10 +56,38 @@ def _engine(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(list(argv), capture_output=True, text=True, check=False)  # noqa: S603
 
 
-def _check(result: subprocess.CompletedProcess[str], what: str) -> subprocess.CompletedProcess[str]:
-    if result.returncode != 0:
-        raise NarrattyError(f"{what} failed: {(result.stderr or result.stdout).strip()}")
-    return result
+@dataclass(frozen=True)
+class EngineClient:
+    """The container engine's command line (``docker`` or ``podman``), and where progress goes."""
+
+    engine: str
+    run: Engine = _engine
+    log: Log | None = None
+
+    def check(self, argv: Sequence[str], what: str) -> subprocess.CompletedProcess[str]:
+        """Run ``argv``; fail with ``what`` when it fails."""
+        result = self.run(argv)
+        if result.returncode != 0:
+            raise NarrattyError(f"{what} failed: {(result.stderr or result.stdout).strip()}")
+        return result
+
+    def say(self, message: str) -> None:
+        """Report progress, when anyone listens."""
+        if self.log:
+            self.log(message)
+
+
+@dataclass(frozen=True)
+class Launch:
+    """How to start an environment: kept for later runs, rebuilt, and how it is marked.
+
+    ``labels`` and ``name`` mark an environment kept for later runs (``env up``).
+    """
+
+    keep: bool = False
+    rebuild: bool = False
+    labels: dict[str, str] | None = None
+    name: str | None = None
 
 
 # ── what to run ───────────────────────────────────────────────────────────────
@@ -125,14 +153,13 @@ class ImageInfo:
         return "/root" if self.user in ("", "root", "0") or self.user.startswith("0:") else "/"
 
 
-def inspect_image(engine: str, ref: str, *, run: Engine = _engine, log: Log | None = None) -> ImageInfo:
+def inspect_image(client: EngineClient, ref: str) -> ImageInfo:
     """Inspect ``ref``, pulling it first when it is not there."""
-    result = run([engine, "image", "inspect", ref])
+    result = client.run([client.engine, "image", "inspect", ref])
     if result.returncode != 0:
-        if log:
-            log(f"pulling {ref}")
-        _check(run([engine, "pull", ref]), f"pulling {ref}")
-        result = _check(run([engine, "image", "inspect", ref]), f"inspecting {ref}")
+        client.say(f"pulling {ref}")
+        client.check([client.engine, "pull", ref], f"pulling {ref}")
+        result = client.check([client.engine, "image", "inspect", ref], f"inspecting {ref}")
     data = json.loads(result.stdout)[0]
     config = data.get("Config") or {}
     architecture = str(data.get("Architecture", ""))
@@ -148,46 +175,23 @@ def inspect_image(engine: str, ref: str, *, run: Engine = _engine, log: Log | No
     return ImageInfo(ref, image_id, ARCHITECTURES[architecture], str(config.get("User") or ""), env)
 
 
-def prepare_image(
-    environment: Environment,
-    *,
-    spec_dir: Path,
-    engine: str,
-    rebuild: bool = False,
-    run: Engine = _engine,
-    log: Log | None = None,
-) -> ImageInfo:
+def prepare_image(environment: Environment, client: EngineClient, *, rebuild: bool = False) -> ImageInfo:
     """Pull the environment's image, and add its packages and setup."""
-    from narratty.env_image import build_layer
-    from narratty.paths import cache_dir
+    from narratty.env_image import layered_tag
 
     if environment.image is None:
         raise AssertionError(environment)
-    ref = environment.image
-    image = inspect_image(engine, ref, run=run, log=log)
-    if not environment.layered:
-        return image
-    tag = build_layer(
-        environment,
-        ref,
-        image.id,
-        image.user,
-        engine=engine,
-        cache=cache_dir(),
-        run=run,
-        rebuild=rebuild,
-        log=log,
-    )
-    return inspect_image(engine, tag, run=run, log=log)
+    image = inspect_image(client, environment.image)
+    tag = layered_tag(environment, image, client, rebuild=rebuild)
+    return image if tag is None else inspect_image(client, tag)
 
 
 def agent_dir(
-    engine: str,
+    client: EngineClient,
     narratty_image: str,
     architecture: str,
     *,
     cache: Path,
-    run: Engine = _engine,
     env: dict[str, str] | None = None,
 ) -> Path:
     """Directory holding the static agent for ``architecture``.
@@ -199,13 +203,7 @@ def agent_dir(
     if override := environ.get("NARRATTY_AGENT_DIR"):
         root = Path(override).expanduser()
     else:
-        image_id = _check(
-            run([engine, "image", "inspect", "--format", "{{.Id}}", narratty_image]),
-            f"inspecting {narratty_image}",
-        ).stdout.strip()
-        root = cache / "agent" / image_id.removeprefix("sha256:")[:16]
-        if not root.is_dir():
-            _extract(engine, narratty_image, IMAGE_AGENT_DIR, root, run)
+        root = _image_agents(client, narratty_image, cache)
     directory = root / architecture
     if not (directory / "narratty-agent").is_file():
         raise MissingDependencyError(
@@ -215,16 +213,29 @@ def agent_dir(
     return directory
 
 
-def _extract(engine: str, image: str, source: str, dest: Path, run: Engine) -> None:
+def _image_agents(client: EngineClient, narratty_image: str, cache: Path) -> Path:
+    """The agents of ``narratty_image``, copied into the cache the first time."""
+    image_id = client.check(
+        [client.engine, "image", "inspect", "--format", "{{.Id}}", narratty_image],
+        f"inspecting {narratty_image}",
+    ).stdout.strip()
+    root = cache / "agent" / image_id.removeprefix("sha256:")[:16]
+    if not root.is_dir():
+        _extract_agents(client, narratty_image, root)
+    return root
+
+
+def _extract_agents(client: EngineClient, image: str, dest: Path) -> None:
+    engine, source = client.engine, IMAGE_AGENT_DIR
     name = f"narratty-extract-{uuid.uuid4().hex[:12]}"
     partial = dest.with_name(dest.name + f".{name}")
-    _check(run([engine, "create", "--name", name, image]), f"reading {image}")
+    client.check([engine, "create", "--name", name, image], f"reading {image}")
     try:
         partial.mkdir(parents=True)
-        _check(run([engine, "cp", f"{name}:{source}/.", str(partial)]), f"copying {source} from {image}")
+        client.check([engine, "cp", f"{name}:{source}/.", str(partial)], f"copying {source} from {image}")
         partial.rename(dest)
     finally:
-        run([engine, "rm", "--force", name])
+        client.run([engine, "rm", "--force", name])
         if partial.exists():
             import shutil
 
@@ -271,8 +282,9 @@ class Session:
         return [f"{self.volume}:{RECORDER_RUN_DIR}"], None
 
 
-def user_flags(engine: str, user: str) -> list[str]:
+def user_flags(environment: Environment, client: EngineClient) -> list[str]:
     """``run`` flags for ``environment.user``."""
+    user, engine = environment.user, client.engine
     if user == "image":
         return []
     if user != "host":
@@ -290,29 +302,6 @@ def home_for(environment: Environment, image: ImageInfo) -> str:
 def spec_key(spec_path: Path) -> str:
     """Identifies a spec file in container names and labels."""
     return hashlib.sha256(str(spec_path.resolve()).encode()).hexdigest()[:12]
-
-
-def create_run_volume(engine: str, name: str, run: Engine) -> None:
-    """A small tmpfs volume for the agent's socket, shared with the narratty container."""
-    _check(
-        run(
-            [
-                engine,
-                "volume",
-                "create",
-                "--label",
-                "narratty.environment=1",
-                "--opt",
-                "type=tmpfs",
-                "--opt",
-                "device=tmpfs",
-                "--opt",
-                "o=size=1m,mode=1777",
-                name,
-            ]
-        ),  # fmt: skip
-        "creating the agent's volume",
-    )
 
 
 @dataclass
@@ -336,135 +325,166 @@ class Mounts:
             volumes.append(f"{self.toolkit}:{TOOLKIT_DIR}:ro")
         return volumes
 
+    def open_run_volume(self, prefix: str, client: EngineClient, cleanup: ExitStack, *, keep: bool) -> None:
+        """With an agent, a small tmpfs volume for its socket, shared with the narratty container.
 
-def run_argv(
-    environment: Environment,
-    image: ImageInfo,
-    *,
-    engine: str,
-    name: str,
-    shell: str,
-    workspace: PreparedWorkspace,
-    mounts: Mounts,
-    network: str,
-    keep: bool,
-) -> list[str]:
+        ``cleanup`` removes it unless ``keep``.
+        """
+        if self.agent is None:
+            return
+        self.volume = f"{prefix}-run"
+        self.labels["narratty.volume"] = self.volume
+        client.check(
+            [
+                client.engine,
+                "volume",
+                "create",
+                "--label",
+                "narratty.environment=1",
+                "--opt",
+                "type=tmpfs",
+                "--opt",
+                "device=tmpfs",
+                "--opt",
+                "o=size=1m,mode=1777",
+                self.volume,
+            ],  # fmt: skip
+            "creating the agent's volume",
+        )
+        if not keep:
+            cleanup.callback(client.run, [client.engine, "volume", "rm", "--force", self.volume])
+
+
+@dataclass(frozen=True)
+class ImageRun:
+    """What the container of an image environment is made of."""
+
+    environment: Environment
+    image: ImageInfo
+    shell: str
+    workspace: PreparedWorkspace
+    mounts: Mounts
+    network: str = "none"
+
+
+def run_argv(plan: ImageRun, client: EngineClient, launch: Launch) -> list[str]:
     """``run`` command for an image environment.
 
     The container idles in an interactive ``shell`` (it only has to stay up); demo
     shells are started next to it with ``exec``.
     """
+    environment, workspace, mounts = plan.environment, plan.workspace, plan.mounts
     workdir = environment.mount_point
     argv = [
-        engine, "run", "--detach", "--interactive", "--tty", "--init", "--name", name,
+        client.engine, "run", "--detach", "--interactive", "--tty", "--init", "--name", str(launch.name),
         "--label", "narratty.environment=1",
-        "--network", network,
+        "--network", plan.network,
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
-        *user_flags(engine, environment.user),
+        *user_flags(environment, client),
         "--workdir", workdir,
         "--volume", f"{workspace.path}:{workdir}" + (":ro" if workspace.read_only else ""),
+        *([] if launch.keep else ["--rm"]),
+        *_filesystem_flags(environment),
+        *_pairs("--label", mounts.labels),
+        *[flag for volume in mounts.volumes() for flag in ("--volume", volume)],
+        *_pairs("--env", mounts.access.env),
     ]  # fmt: skip
-    if not keep:
-        argv.append("--rm")
-    if environment.read_only:
-        argv += ["--read-only", "--tmpfs", "/tmp:rw,exec,mode=1777"]
+    return [*argv, "--entrypoint", plan.shell, plan.image.ref]
+
+
+def _filesystem_flags(environment: Environment) -> list[str]:
+    """A read-only root, and the host user's writable home."""
+    flags = ["--read-only", "--tmpfs", "/tmp:rw,exec,mode=1777"] if environment.read_only else []
     if environment.user == "host":
-        argv += ["--tmpfs", f"{HOST_HOME}:rw,mode=1777", "--env", f"HOME={HOST_HOME}"]
-    for key, value in sorted(mounts.labels.items()):
-        argv += ["--label", f"{key}={value}"]
-    for volume in mounts.volumes():
-        argv += ["--volume", volume]
-    for key, value in sorted(mounts.access.env.items()):
-        argv += ["--env", f"{key}={value}"]
-    return [*argv, "--entrypoint", shell, image.ref]
+        flags += ["--tmpfs", f"{HOST_HOME}:rw,mode=1777", "--env", f"HOME={HOST_HOME}"]
+    return flags
+
+
+def _pairs(flag: str, values: Mapping[str, str]) -> list[str]:
+    """``flag key=value`` for each entry, sorted by key."""
+    return [arg for key, value in sorted(values.items()) for arg in (flag, f"{key}={value}")]
 
 
 @contextmanager
-def start(
-    environment: Environment,
-    image: ImageInfo,
-    *,
-    engine: str,
-    shell: str,
-    workspace: PreparedWorkspace,
-    mounts: Mounts,
-    network: str,
-    name: str | None = None,
-    keep: bool = False,
-    run: Engine = _engine,
-    log: Log | None = None,
-) -> Iterator[Session]:
+def start(plan: ImageRun, client: EngineClient, launch: Launch) -> Iterator[Session]:
     """Start an image environment; with an agent, serve demo shells on a socket.
 
-    Everything is removed afterwards unless ``keep``.
+    Everything is removed afterwards unless ``launch.keep``.
     """
-    say = log or (lambda _message: None)
-    name = name or f"narratty-env-{uuid.uuid4().hex[:12]}"
+    environment, image, mounts = plan.environment, plan.image, plan.mounts
+    engine, keep = client.engine, launch.keep
+    name = launch.name or f"narratty-env-{uuid.uuid4().hex[:12]}"
+    launch = replace(launch, name=name)
     with ExitStack() as cleanup:
-        if mounts.agent is not None:
-            mounts.volume = f"{name}-run"
-            mounts.labels["narratty.volume"] = mounts.volume
-            create_run_volume(engine, mounts.volume, run)
-            if not keep:
-                cleanup.callback(run, [engine, "volume", "rm", "--force", mounts.volume])
+        mounts.open_run_volume(name, client, cleanup, keep=keep)
         mounts.labels["narratty.workdir"] = environment.mount_point
-        say(f"starting the environment ({image.ref})")
-        argv = run_argv(
-            environment, image, engine=engine, name=name, shell=shell, workspace=workspace,
-            mounts=mounts, network=network, keep=keep,
-        )  # fmt: skip
-        result = run(argv)
+        client.say(f"starting the environment ({image.ref})")
+        result = client.run(run_argv(plan, client, launch))
         if result.returncode != 0:
             raise NarrattyError(
                 f"starting {image.ref} failed: {(result.stderr or result.stdout).strip()}",
-                hint=f"The image needs Linux and `{shell}` (terminal.shell).",
+                hint=f"The image needs Linux and `{plan.shell}` (terminal.shell).",
             )
         if not keep:
-            cleanup.callback(run, [engine, "rm", "--force", name])
+            cleanup.callback(client.run, [engine, "rm", "--force", name])
         if mounts.agent is not None:
-            serve_agent(engine, name, AGENT, SOCKET, environment.mount_point, run=run)
+            serve_agent(client, AgentServer(name, environment.mount_point))
         yield Session(engine, name, environment.mount_point, mounts.volume)
         if keep:
-            say(f"kept the environment {name}; remove it with `narratty env down` or `{engine} rm -f {name}`")
+            client.say(
+                f"kept the environment {name}; remove it with `narratty env down` or `{engine} rm -f {name}`"
+            )
 
 
-def add_toolkit(
-    environment: Environment, image: ImageInfo, mounts: Mounts, *, engine: str, run: Engine, log: Log | None
-) -> None:
+def add_toolkit(environment: Environment, image: ImageInfo, mounts: Mounts, client: EngineClient) -> None:
     """Mount the demo toolkit (unless ``toolkit: off``) and put it on ``PATH``."""
     from narratty.env_toolkit import toolkit_dir, toolkit_env
     from narratty.paths import cache_dir
 
     if environment.toolkit == "off":
         return
-    mounts.toolkit = toolkit_dir(engine, image.architecture, cache=cache_dir(), run=run, log=log)
+    mounts.toolkit = toolkit_dir(
+        client.engine, image.architecture, cache=cache_dir(), run=client.run, log=client.log
+    )
     if mounts.toolkit is not None:
         mounts.access.env.update(toolkit_env(environment.toolkit, image.env.get("PATH")))
 
 
-def serve_agent(
-    engine: str,
-    container: str,
-    agent: str,
-    socket: str,
-    workdir: str | None,
-    *,
-    user: str | None = None,
-    once: bool = False,
-    run: Engine = _engine,
-) -> None:
-    """Start ``agent serve`` in ``container`` and wait until it answers."""
-    serve = [agent, "serve", "--socket", socket]
-    if workdir:
-        serve += ["--workdir", workdir]
-    if once:
-        serve.append("--once")
-    as_user = ["--user", user] if user else []
-    _check(run([engine, "exec", "--detach", *as_user, container, *serve]), "starting narratty-agent")
-    ping = run([engine, "exec", container, agent, "ping", "--socket", socket, "--wait", READY_TIMEOUT])
+@dataclass(frozen=True)
+class AgentServer:
+    """Where ``narratty-agent serve`` runs, and how."""
+
+    container: str
+    workdir: str | None
+    agent: str = AGENT
+    socket: str = SOCKET
+    user: str | None = None
+    once: bool = False
+
+    @property
+    def command(self) -> list[str]:
+        """``narratty-agent serve`` with its options."""
+        serve = [self.agent, "serve", "--socket", self.socket]
+        if self.workdir:
+            serve += ["--workdir", self.workdir]
+        if self.once:
+            serve.append("--once")
+        return serve
+
+
+def serve_agent(client: EngineClient, server: AgentServer) -> None:
+    """Start ``agent serve`` in the container and wait until it answers."""
+    engine, container = client.engine, server.container
+    as_user = ["--user", server.user] if server.user else []
+    client.check(
+        [engine, "exec", "--detach", *as_user, container, *server.command], "starting narratty-agent"
+    )
+    ping = client.run(
+        [engine, "exec", container, server.agent, "ping", "--socket", server.socket, "--wait", READY_TIMEOUT]
+    )
     if ping.returncode != 0:
-        logs = run([engine, "logs", container])
+        logs = client.run([engine, "logs", container])
         raise NarrattyError(
             f"narratty-agent did not start in the environment: {(ping.stderr or ping.stdout).strip()}",
             hint=(logs.stdout + logs.stderr).strip()[-500:] or None,
@@ -474,15 +494,16 @@ def serve_agent(
 # ── environments kept for later runs (env up / down) ──────────────────────────
 
 
-def running(engine: str, spec_path: Path, *, run: Engine = _engine) -> tuple[Session, Path] | None:
+def running(client: EngineClient, spec_path: Path) -> tuple[Session, Path] | None:
     """The environment ``env up`` started for ``spec_path``, and its workspace."""
+    engine = client.engine
     key = spec_key(spec_path)
-    found = run([engine, "ps", "--format", "{{.Names}}", "--filter", f"label=narratty.spec={key}"])
+    found = client.run([engine, "ps", "--format", "{{.Names}}", "--filter", f"label=narratty.spec={key}"])
     container = next(iter(found.stdout.split()), None) if found.returncode == 0 else None
     if container is None:
         return None
     inspect = [engine, "inspect", "--format", "{{json .Config.Labels}}", container]
-    labels = json.loads(_check(run(inspect), "inspecting the environment").stdout or "{}") or {}
+    labels = json.loads(client.check(inspect, "inspecting the environment").stdout or "{}") or {}
     session = Session(
         engine,
         container,
@@ -493,25 +514,30 @@ def running(engine: str, spec_path: Path, *, run: Engine = _engine) -> tuple[Ses
     return session, Path(labels["narratty.workspace"])
 
 
-def down(engine: str, spec_path: Path, *, run: Engine = _engine, log: Log | None = None) -> int:
+def down(client: EngineClient, spec_path: Path) -> int:
     """Remove every environment kept for ``spec_path``; returns how many."""
-    import shutil
-
     key = spec_key(spec_path)
-    found = run([engine, "ps", "--all", "--quiet", "--filter", f"label=narratty.spec={key}"])
+    found = client.run([client.engine, "ps", "--all", "--quiet", "--filter", f"label=narratty.spec={key}"])
     containers = found.stdout.split() if found.returncode == 0 else []
     for container in containers:
-        labels = json.loads(
-            run([engine, "inspect", "--format", "{{json .Config.Labels}}", container]).stdout or "{}"
-        ) or {}  # fmt: skip
-        if project := labels.get("com.docker.compose.project"):
-            run([engine, "compose", "--project-name", project, "down", "--volumes", "--remove-orphans"])
-        else:
-            run([engine, "rm", "--force", container])
-        if volume := labels.get("narratty.volume"):
-            run([engine, "volume", "rm", "--force", volume])
-        if snapshot := labels.get("narratty.snapshot"):
-            shutil.rmtree(snapshot, ignore_errors=True)
-        if log:
-            log(f"removed {labels.get('narratty.name', container)}")
+        _remove_kept(client, container)
     return len(containers)
+
+
+def _remove_kept(client: EngineClient, container: str) -> None:
+    """Remove one kept environment: its container or Compose project, its volume and snapshot."""
+    import shutil
+
+    engine, run = client.engine, client.run
+    labels = json.loads(
+        run([engine, "inspect", "--format", "{{json .Config.Labels}}", container]).stdout or "{}"
+    ) or {}  # fmt: skip
+    if project := labels.get("com.docker.compose.project"):
+        run([engine, "compose", "--project-name", project, "down", "--volumes", "--remove-orphans"])
+    else:
+        run([engine, "rm", "--force", container])
+    if volume := labels.get("narratty.volume"):
+        run([engine, "volume", "rm", "--force", volume])
+    if snapshot := labels.get("narratty.snapshot"):
+        shutil.rmtree(snapshot, ignore_errors=True)
+    client.say(f"removed {labels.get('narratty.name', container)}")

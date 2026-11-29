@@ -12,17 +12,26 @@ import socket
 import sys
 import threading
 from collections.abc import Sequence
+from typing import NamedTuple
 
 BUFFER = 64 * 1024
 
 
-def parse_rule(rule: str) -> tuple[int, str, int]:
+class Rule(NamedTuple):
+    """Connections to ``listen_port`` go to ``host:port``."""
+
+    listen_port: int
+    host: str
+    port: int
+
+
+def parse_rule(rule: str) -> Rule:
     """``443=203.0.113.7:443`` → ``(443, "203.0.113.7", 443)``."""
     listen, _, target = rule.partition("=")
     host, _, port = target.rpartition(":")
-    if not (listen.isdigit() and host and port.isdigit()):
+    if not all((listen.isdigit(), host, port.isdigit())):
         raise ValueError(f"invalid rule {rule!r}, expected LISTEN_PORT=HOST:PORT")
-    return int(listen), host.strip("[]"), int(port)
+    return Rule(int(listen), host.strip("[]"), int(port))
 
 
 def _pump(source: socket.socket, sink: socket.socket) -> None:
@@ -37,7 +46,8 @@ def _pump(source: socket.socket, sink: socket.socket) -> None:
                 sock.shutdown(how)
 
 
-def _handle(client: socket.socket, host: str, port: int) -> None:
+def _handle(client: socket.socket, rule: Rule) -> None:
+    host, port = rule.host, rule.port
     try:
         upstream = socket.create_connection((host, port), timeout=15)
     except OSError as error:
@@ -52,9 +62,9 @@ def _handle(client: socket.socket, host: str, port: int) -> None:
         back.join()
 
 
-def serve(listen_port: int, host: str, port: int, *, bind: str = "0.0.0.0") -> socket.socket:  # noqa: S104
+def serve(rule: Rule, *, bind: str = "0.0.0.0") -> socket.socket:  # noqa: S104
     """Start forwarding in a background thread; returns the listening socket."""
-    server = socket.create_server((bind, listen_port), reuse_port=False)
+    server = socket.create_server((bind, rule.listen_port), reuse_port=False)
 
     def accept_loop() -> None:
         while True:
@@ -62,7 +72,7 @@ def serve(listen_port: int, host: str, port: int, *, bind: str = "0.0.0.0") -> s
                 client, _ = server.accept()
             except OSError:
                 return
-            threading.Thread(target=_handle, args=(client, host, port), daemon=True).start()
+            threading.Thread(target=_handle, args=(client, rule), daemon=True).start()
 
     threading.Thread(target=accept_loop, daemon=True).start()
     return server
@@ -73,9 +83,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     rules = [parse_rule(rule) for rule in (sys.argv[1:] if argv is None else argv)]
     if not rules:
         raise SystemExit("usage: python -m narratty.forward LISTEN_PORT=HOST:PORT ...")
-    for listen_port, host, port in rules:
-        serve(listen_port, host, port)
-        print(f"narratty-forward: :{listen_port} -> {host}:{port}", flush=True)
+    for rule in rules:
+        serve(rule)
+        print(f"narratty-forward: :{rule.listen_port} -> {rule.host}:{rule.port}", flush=True)
     threading.Event().wait()
 
 
