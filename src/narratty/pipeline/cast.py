@@ -45,14 +45,14 @@ def record_cast(planned: Plan, site: RecordingSite, *, fast: bool) -> Recording:
 
 def cast_page(job: Job, recording: Recording) -> str:
     """The HTML page that plays the cast with its narration, overlays and browser views."""
-    from narratty.render.overlays import frame_px, page_overlays, schedule
-    from narratty.render.player import CUSTOM_THEME, player_page, player_theme
+    from narratty.render.overlays import page_overlays, schedule
+    from narratty.render.player import CUSTOM_THEME, PlayerPage, player_theme
 
     spec = job.planned.spec
     times = recording.scene_starts_ms | recording.cues_ms
     shown = schedule(spec, times) if has_overlays(spec) else []
-    overlays = page_overlays(shown, spec.terminal, frame_px(spec))
-    return player_page(
+    overlays = page_overlays(shown, spec)
+    return PlayerPage(
         spec.meta.title,
         recording.cast,
         CastOutputs(job.output).audio,
@@ -62,7 +62,7 @@ def cast_page(job: Job, recording: Recording) -> str:
         overlays=overlays,
         browsers=_page_views(job, times, shown),
         band=page_band(spec),
-    )
+    ).render()
 
 
 def _page_views(job: Job, times: dict[str, int], shown: Sequence[Shown]) -> list[dict[str, Any]]:

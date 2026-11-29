@@ -23,7 +23,7 @@ from pathlib import Path
 from narratty.errors import RenderError
 from narratty.render.media import LogLine, Runner, _run, _tail, require
 from narratty.render.tape import FRAMERATE
-from narratty.timeline import Timeline
+from narratty.timeline import SceneTiming, Timeline
 
 _SETUP = ("File:", "Output ", "Set ")
 
@@ -31,7 +31,7 @@ _SETUP = ("File:", "Output ", "Set ")
 def _recorded(log: Sequence[LogLine]) -> Iterator[tuple[float, str]]:
     """Each command VHS ran, with the recorded (shown) seconds before it."""
     recorded, since = 0.0, None
-    commands = itertools.dropwhile(lambda line: not _is_command(line.text.strip()), log)
+    commands = itertools.dropwhile(lambda line: not _is_command(line), log)
     for index, line in enumerate(commands):
         if index == 0:
             since = line.at
@@ -44,8 +44,9 @@ def _recorded(log: Sequence[LogLine]) -> Iterator[tuple[float, str]]:
             since = line.at
 
 
-def _is_command(text: str) -> bool:
+def _is_command(line: LogLine) -> bool:
     # Skips the file name, output, settings and browser download lines VHS prints first.
+    text = line.text.strip()
     return bool(text) and not text.startswith((*_SETUP, "[")) and text[:1].isupper()
 
 
@@ -129,6 +130,7 @@ def remap(position_ms: int, segments: Sequence[Segment]) -> int:
 
 def layout(timeline: Timeline, positions: dict[str, int]) -> Layout:
     """Segments and final scene starts from the markers' positions in the recording."""
+    markers = _Markers(positions)
     segments: list[Segment] = []
     offsets: dict[str, int] = {}
     for timing in timeline.scenes:
@@ -137,29 +139,46 @@ def layout(timeline: Timeline, positions: dict[str, int]) -> Layout:
         if not timing.timelapse:
             offsets[timing.scene_id] = timing.audio_offset_ms
             continue
-        start = _position(positions, f"scene-{timing.scene_id}")
-        end = max(start, _position(positions, f"end-{timing.scene_id}"))
+        start = markers.start(timing)
+        end = max(start, markers.end(timing))
         sped = round((end - start) / timing.timelapse)
         offset, freeze = timing.timelapse_layout(sped)
         segments.append(Segment(start, end, timing.timelapse, freeze))
         offsets[timing.scene_id] = offset
     starts = {
-        timing.scene_id: remap(_position(positions, f"scene-{timing.scene_id}"), segments)
+        timing.scene_id: remap(markers.start(timing), segments)
         for timing in timeline.scenes
         if not timing.hidden
     }
-    cues = {
-        label.removeprefix("cue-"): remap(position, segments)
-        for label, position in positions.items()
-        if label.startswith("cue-")
-    }
-    return Layout(tuple(segments), starts, offsets, cues)
+    return Layout(tuple(segments), starts, offsets, markers.cues(segments))
 
 
-def _position(positions: dict[str, int], label: str) -> int:
-    if label not in positions:
-        raise RenderError(f"VHS did not log the marker {label!r}")
-    return positions[label]
+@dataclass(frozen=True)
+class _Markers:
+    """Positions in the recording by marker label: ``scene-<id>``, ``end-<id>`` and ``cue-<label>``."""
+
+    positions: dict[str, int]
+
+    def start(self, timing: SceneTiming) -> int:
+        """Where the scene starts."""
+        return self._at(f"scene-{timing.scene_id}")
+
+    def end(self, timing: SceneTiming) -> int:
+        """Where the (timelapse) scene ends."""
+        return self._at(f"end-{timing.scene_id}")
+
+    def cues(self, segments: Sequence[Segment]) -> dict[str, int]:
+        """Each cue's position in the final video."""
+        return {
+            label.removeprefix("cue-"): remap(position, segments)
+            for label, position in self.positions.items()
+            if label.startswith("cue-")
+        }
+
+    def _at(self, label: str) -> int:
+        if label not in self.positions:
+            raise RenderError(f"VHS did not log the marker {label!r}")
+        return self.positions[label]
 
 
 def filter_graph(segments: Sequence[Segment], framerate: int = FRAMERATE) -> str:
@@ -187,31 +206,40 @@ def filter_graph(segments: Sequence[Segment], framerate: int = FRAMERATE) -> str
     return ";".join(graph)
 
 
+@dataclass(frozen=True)
+class _Encode:
+    """One ffmpeg run: ``video`` through ``filters``, encoded as H.264 at ``framerate`` to ``out``."""
+
+    video: Path
+    filters: tuple[str, ...]
+    out: Path
+    framerate: int
+    runner: Runner
+    purpose: str  # completes "ffmpeg failed to ..."
+
+    def run(self) -> None:
+        """Run ffmpeg; :class:`RenderError` with its output if it fails."""
+        argv = [
+            require("ffmpeg"), "-y", "-v", "error", "-i", str(self.video), *self.filters,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
+            "-r", str(self.framerate), str(self.out),
+        ]  # fmt: skip
+        result = self.runner(argv)
+        if result.returncode != 0:
+            raise RenderError(f"ffmpeg failed to {self.purpose}:\n{_tail(result)}")
+
+
 def retime(
     video: Path, factor: float, out: Path, *, framerate: int = FRAMERATE, runner: Runner = _run
 ) -> None:
     """Write ``video`` stretched ``factor`` times longer to ``out``, repeating frames."""
-    argv = [
-        require("ffmpeg"), "-y", "-v", "error", "-i", str(video),
-        "-vf", f"setpts=PTS*{factor:.6f},fps={framerate}",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-r", str(framerate), str(out),
-    ]  # fmt: skip
-    result = runner(argv)
-    if result.returncode != 0:
-        raise RenderError(f"ffmpeg failed to stretch the recording:\n{_tail(result)}")
+    filters = ("-vf", f"setpts=PTS*{factor:.6f},fps={framerate}")
+    _Encode(video, filters, out, framerate, runner, "stretch the recording").run()
 
 
 def speed_up(
     video: Path, segments: Sequence[Segment], out: Path, *, framerate: int = FRAMERATE, runner: Runner = _run
 ) -> None:
     """Write ``video`` with ``segments`` sped up to ``out``."""
-    argv = [
-        require("ffmpeg"), "-y", "-v", "error", "-i", str(video),
-        "-filter_complex", filter_graph(segments, framerate), "-map", "[out]",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-r", str(framerate), str(out),
-    ]  # fmt: skip
-    result = runner(argv)
-    if result.returncode != 0:
-        raise RenderError(f"ffmpeg failed to speed up the timelapse scenes:\n{_tail(result)}")
+    filters = ("-filter_complex", filter_graph(segments, framerate), "-map", "[out]")
+    _Encode(video, filters, out, framerate, runner, "speed up the timelapse scenes").run()

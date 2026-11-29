@@ -129,6 +129,10 @@ class Look:
     def design_px(self, video_px: int) -> int:
         return round(video_px * DESIGN_WIDTH / self.width)
 
+    def theme_of(self, slide: Slide) -> SlideTheme:
+        """The slide's own theme, else this look's."""
+        return slide.theme or self.theme
+
 
 def look_of(spec: Spec) -> Look:
     """The slides' look from ``spec``: ``slides`` and the terminal's size and colours."""
@@ -155,22 +159,45 @@ def page(slide: Slide, look: Look | SlideTheme, workspace: Path) -> str:
     ``look`` is the spec's (a theme name stands for the defaults); a slide's own ``theme`` wins.
     """
     look = look if isinstance(look, Look) else Look(theme=look)
-    theme = slide.theme or look.theme
-    footer = script = ""
+    content = _content(slide, look, workspace)
+    title = f"<h1>{html.escape(slide.title)}</h1>" if slide.title else ""
+    footer = f"<footer>{content.footer}</footer>" if content.footer else ""
+    focus = f' data-mermaid-focus="{html.escape(slide.focus, quote=True)}"' if slide.focus else ""
+    classes = " ".join(["slide", content.kind, *look.classes.split()])
+    return (
+        f'<!doctype html><html><head><meta charset="utf-8"><style>{_style(slide, look)}</style></head>'
+        f'<body data-mermaid-theme="{MERMAID_THEMES[look.theme_of(slide)]}"{focus}>'
+        f'<section class="{html.escape(classes, quote=True)}">'
+        f'{title}<div class="content">{content.body}</div>{footer}'
+        "</section>" + (f"<script>{content.script}</script>" if content.script else "") + "</body></html>"
+    )
+
+
+@dataclass(frozen=True)
+class _Content:
+    """What a slide shows: its kind (a CSS class), the HTML, a page counter and a script."""
+
+    kind: str
+    body: str
+    footer: str = ""
+    script: str = ""
+
+
+def _content(slide: Slide, look: Look, workspace: Path) -> _Content:
     if slide.table is not None:
-        kind = "table"
         body, footer = _table(slide.table, slide)
-        script = _FOLLOW_MARK
-    elif slide.mermaid is not None:
-        kind, body = "mermaid", f'<div class="mermaid">{html.escape(slide.mermaid)}</div>'
-    elif slide.code is not None:
-        kind, body = "code", _code(slide.code, slide.lang, theme, look, titled=bool(slide.title))
-    elif slide.points is not None:
-        kind, body = "points", _points(slide.points, slide.current)
-    else:
-        assert slide.image is not None
-        kind = "image"
-        body = f'<img alt="{html.escape(slide.title or "")}" src="{_image_src(slide.image, workspace)}">'
+        return _Content("table", body, footer, _FOLLOW_MARK)
+    if slide.mermaid is not None:
+        return _Content("mermaid", f'<div class="mermaid">{html.escape(slide.mermaid)}</div>')
+    if slide.code is not None:
+        return _Content("code", _code(slide, look))
+    if slide.points is not None:
+        return _Content("points", _points(slide))
+    return _Content("image", _image(slide, workspace))
+
+
+def _style(slide: Slide, look: Look) -> str:
+    """The page's CSS: the layout, the built-in look, and the ``slides.css``."""
     height = look.design_height
     band = look.design_px(look.band)
     sizes = {
@@ -185,27 +212,17 @@ def page(slide: Slide, look: Look | SlideTheme, workspace: Path) -> str:
         "gap": round(height * 0.026),
         "item_pad": round(height * 0.012),
     }
+    theme = look.theme_of(slide)
     colors = COLORS[theme]
     if theme == "dark" and look.background:
         colors = colors | {"bg": look.background}
     band_color = look.band_color or colors["bg"]
-    style = (
+    return (
         _LAYOUT.format(**colors, **sizes, band_color=band_color)
         # Under a slides.css the title takes the theme's text colour (Marp themes leave h1 to it).
         + _LOOK.format(**colors, **sizes, title_color="inherit" if look.css else colors["accent"])
         + _STATES
         + look.css
-    )
-    title = f"<h1>{html.escape(slide.title)}</h1>" if slide.title else ""
-    footer = f"<footer>{footer}</footer>" if footer else ""
-    focus = f' data-mermaid-focus="{html.escape(slide.focus, quote=True)}"' if slide.focus else ""
-    classes = " ".join(["slide", kind, *look.classes.split()])
-    return (
-        f'<!doctype html><html><head><meta charset="utf-8"><style>{style}</style></head>'
-        f'<body data-mermaid-theme="{MERMAID_THEMES[theme]}"{focus}>'
-        f'<section class="{html.escape(classes, quote=True)}">'
-        f'{title}<div class="content">{body}</div>{footer}'
-        "</section>" + (f"<script>{script}</script>" if script else "") + "</body></html>"
     )
 
 
@@ -229,10 +246,11 @@ def _table(table: SlideTable, slide: Slide) -> tuple[str, str]:
     return f"<table>{thead}<tbody>{body}</tbody></table>", footer
 
 
-def _points(points: list[str], current: int | None) -> str:
-    """The points as a list; ``current`` (from 1) marked, the ones before and after it dimmed."""
+def _points(slide: Slide) -> str:
+    """The points as a list; the ``current`` one (from 1) marked, the ones before and after it dimmed."""
+    current = slide.current
     items = []
-    for number, point in enumerate(points, 1):
+    for number, point in enumerate(slide.points or [], 1):
         state = (
             ""
             if current is None
@@ -250,22 +268,23 @@ def _points(points: list[str], current: int | None) -> str:
     return f'<ul class="points">{"".join(items)}</ul>'
 
 
-def _code(code: str, lang: str | None, theme: SlideTheme, look: Look, *, titled: bool) -> str:
-    """The code, highlighted by Pygments, as large as fits the slide."""
+def _code(slide: Slide, look: Look) -> str:
+    """The slide's code, highlighted by Pygments, as large as fits the slide."""
     from pygments import highlight
     from pygments.formatters import HtmlFormatter
     from pygments.lexers import TextLexer, get_lexer_by_name
     from pygments.util import ClassNotFound
 
+    code, lang = slide.code or "", slide.lang
     try:
         lexer = get_lexer_by_name(lang) if lang else TextLexer()
     except ClassNotFound:
         lexer = TextLexer()
-    formatter = HtmlFormatter(nowrap=True, noclasses=True, style=CODE_STYLES[theme])
+    formatter = HtmlFormatter(nowrap=True, noclasses=True, style=CODE_STYLES[look.theme_of(slide)])
     lines = code.expandtabs(4).split("\n")
     columns = max((len(line) for line in lines), default=1) or 1
     # Monospace glyphs are about 0.6em wide; lines are 1.35em high.
-    room = (look.design_height - look.design_px(look.band)) * (0.70 if titled else 0.80)
+    room = (look.design_height - look.design_px(look.band)) * (0.70 if slide.title else 0.80)
     size = min(30.72, 0.85 * DESIGN_WIDTH / (columns * 0.6), room / (len(lines) * 1.35))
     return (
         f'<pre class="code" style="font-size:{size:.2f}px"><code>'
@@ -273,7 +292,13 @@ def _code(code: str, lang: str | None, theme: SlideTheme, look: Look, *, titled:
     )
 
 
-def _image_src(image: str, workspace: Path) -> str:
+def _image(slide: Slide, workspace: Path) -> str:
+    return f'<img alt="{html.escape(slide.title or "")}" src="{_image_src(slide, workspace)}">'
+
+
+def _image_src(slide: Slide, workspace: Path) -> str:
+    image = slide.image
+    assert image is not None
     if image.startswith("data:"):
         return html.escape(image)
     path = (workspace / image).resolve()
