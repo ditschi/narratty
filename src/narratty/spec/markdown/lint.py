@@ -10,6 +10,7 @@ from __future__ import annotations
 import difflib
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 from narratty.spec.markdown.parse import Block, Code, Comment, Heading, Text
@@ -110,26 +111,31 @@ def _blocks(selected: list[Block], notes: dict[tuple[Path, int], list[str]]) -> 
                 "table left out of the video; a `table` comment speaks it row by row, a `slide` "
                 "comment shows it (a `skip` comment silences this warning)",
             )
-        if not isinstance(block, Code):
-            continue
-        if (
-            block.lang in PROMPT_LANGS
-            and any("left out (no" in what for what in whats)
-            and any(line.startswith("$ ") for line in block.content.splitlines())
-        ):
-            yield _warn(
-                block,
-                "block left out, but its `$ ` lines look like commands; label it `console` to run "
-                'them or add narratty="show" to show it',
-            )
-        if any(", run" in what for what in whats) and (line := _error_line(block)) is not None:
-            shown = block.content.splitlines()[line].strip()
-            yield _warn(
-                block,
-                f"the output shown looks like an error ({shown!r}); if the command is meant to fail, "
-                'add narratty="expect-failure"',
-                block.line + 1 + line,
-            )
+        if isinstance(block, Code):
+            yield from _code_block(block, whats)
+
+
+def _code_block(block: Code, whats: list[str]) -> Iterator[Note]:
+    """A code block whose prompts were left out, or whose shown output looks like an error."""
+    if _has_prompts(block) and any("left out (no" in what for what in whats):
+        yield _warn(
+            block,
+            "block left out, but its `$ ` lines look like commands; label it `console` to run "
+            'them or add narratty="show" to show it',
+        )
+    if any(", run" in what for what in whats) and (line := _error_line(block)) is not None:
+        shown = block.content.splitlines()[line].strip()
+        yield _warn(
+            block,
+            f"the output shown looks like an error ({shown!r}); if the command is meant to fail, "
+            'add narratty="expect-failure"',
+            block.line + 1 + line,
+        )
+
+
+def _has_prompts(block: Code) -> bool:
+    """A block in a language whose ``$ `` lines are likely commands, with such lines."""
+    return block.lang in PROMPT_LANGS and any(line.startswith("$ ") for line in block.content.splitlines())
 
 
 def _left_out(selected: list[Block], notes: dict[tuple[Path, int], list[str]]) -> Iterator[Note]:
@@ -137,9 +143,7 @@ def _left_out(selected: list[Block], notes: dict[tuple[Path, int], list[str]]) -
     left = [
         block
         for block in selected
-        if isinstance(block, Code)
-        and block.lang not in PROMPT_LANGS
-        and any("left out (no title" in what for what in notes.get((block.file, block.line), []))
+        if isinstance(block, Code) and _language_left_out(block, notes.get((block.file, block.line), []))
     ]
     if left:
         where = ", ".join(f"{block.lang} at line {block.line}" for block in left)
@@ -149,6 +153,11 @@ def _left_out(selected: list[Block], notes: dict[tuple[Path, int], list[str]]) -
             f'{count} left out of the video ({where}); add narratty="show" to show one as a slide, '
             "or a title to write it to that file (a skip comment silences this for one block)",
         )
+
+
+def _language_left_out(block: Code, whats: list[str]) -> bool:
+    """A block that the video leaves out for its language (no title to write it to)."""
+    return block.lang not in PROMPT_LANGS and any("left out (no title" in what for what in whats)
 
 
 def _background(selected: list[Block], notes: dict[tuple[Path, int], list[str]]) -> Iterator[Note]:
@@ -184,24 +193,39 @@ def _error_line(block: Code) -> int | None:
 
 def _focus(selected: list[Block]) -> Iterator[Note]:
     """``focus`` ids that the diagram they apply to does not have."""
-    diagram: Code | None = None
-    pending: tuple[Comment, str] | None = None  # a slide comment's focus, for the next diagram
+    check = _FocusCheck()
     for block in selected:
+        yield from check.visit(block)
+
+
+@dataclass
+class _FocusCheck:
+    """The diagram a ``focus`` comment applies to, and a slide comment's focus for the next one."""
+
+    diagram: Code | None = None
+    pending: tuple[Comment, str] | None = None
+
+    def visit(self, block: Block) -> Iterator[Note]:
         if isinstance(block, Heading):
-            diagram = pending = None
+            self.diagram = self.pending = None
         elif isinstance(block, Code) and block.lang == "mermaid":
-            diagram = block
-            if pending is not None:
-                yield from _check_focus(*pending, block)
-            pending = None
+            yield from self._diagram(block)
         elif isinstance(block, Comment) and (match := _COMMENT.match(block.text)):
-            kind, body = match["kind"], match["body"].strip()
-            if kind == "focus" and diagram is not None:
-                yield from _check_focus(block, body, diagram)
-            elif kind == "slide" and "focus:" in body:
-                options = _yaml_value(body, block, "slide")
-                focus = options.get("focus") if isinstance(options, dict) else None
-                pending = (block, str(focus)) if focus is not None else None
+            yield from self._comment(block, match["kind"], match["body"].strip())
+
+    def _diagram(self, diagram: Code) -> Iterator[Note]:
+        self.diagram = diagram
+        if self.pending is not None:
+            yield from _check_focus(*self.pending, diagram)
+        self.pending = None
+
+    def _comment(self, comment: Comment, kind: str, body: str) -> Iterator[Note]:
+        if kind == "focus" and self.diagram is not None:
+            yield from _check_focus(comment, body, self.diagram)
+        elif kind == "slide" and "focus:" in body:
+            options = _yaml_value(body, comment, "slide")
+            focus = options.get("focus") if isinstance(options, dict) else None
+            self.pending = (comment, str(focus)) if focus is not None else None
 
 
 def _check_focus(comment: Comment, focus: str, diagram: Code) -> Iterator[Note]:

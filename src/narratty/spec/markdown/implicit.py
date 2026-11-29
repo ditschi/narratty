@@ -28,11 +28,12 @@ def spec_comment_text(path: Path) -> str:
     from narratty.spec.markdown.parse import Comment, parse_blocks
     from narratty.spec.markdown.source import fail, read_source
 
-    comments = [
+    own = [
         block
         for block in parse_blocks(read_source(path))
-        if isinstance(block, Comment) and block.file == path and SPEC_COMMENT.match(block.text)
+        if isinstance(block, Comment) and block.file == path
     ]
+    comments = [comment for comment in own if SPEC_COMMENT.match(comment.text)]
     if not comments:
         return ""
     if len(comments) > 1:

@@ -45,34 +45,22 @@ class _State:
     def open(self) -> bool:
         return bool(self.quote or self.depth > 0 or self.parens > 0 or self.heredocs)
 
+    @property
+    def in_heredoc(self) -> bool:
+        """The next line belongs to a heredoc body."""
+        return bool(self.heredocs) and not self.quote
+
 
 def split_commands(content: str) -> list[Command]:
     """The commands of a ``bash``/``sh`` block, in order."""
-    commands: list[Command] = []
-    current: Command | None = None
-    state = _State()
+    splitter = _Splitter()
     for offset, line in enumerate(content.splitlines()):
-        if state.heredocs and not state.quote:
-            assert current is not None
-            current.text += "\n" + line
-            delimiter, strip_tabs = state.heredocs[0]
-            if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-                state.heredocs.pop(0)
+        if splitter.state.in_heredoc:
+            splitter.heredoc_line(line)
         else:
-            placeholders = current.placeholders if current else []
-            code = _scan(line, state, placeholders)
-            if current is None:
-                if not code.strip():
-                    continue
-                current = Command(code, offset, placeholders)
-            elif code.strip() or state.quote:
-                current.text += "\n" + code
-        if current is not None and not state.open and not current.text.rstrip().endswith(_CONTINUES):
-            commands.append(current)
-            current, state = None, _State()
-    if current is not None:
-        commands.append(current)
-    return commands
+            splitter.code_line(line, offset)
+        splitter.end_line()
+    return splitter.done()
 
 
 def clean_command(command: str) -> Command:
@@ -87,82 +75,153 @@ def clean_command(command: str) -> Command:
     return first
 
 
-def _scan(line: str, state: _State, placeholders: list[str]) -> str:
-    """``line`` without its comment, updating ``state`` (quotes, keywords, heredocs)."""
-    out: list[str] = []
-    word = ""
-    index = 0
-    state.previous = ""  # every line starts in command position
-    while index < len(line):
-        char = line[index]
-        if state.quote:
-            taken = _quoted(line, index, state, placeholders)
-            out.append(line[index : index + taken])
-            index += taken
-            continue
-        if char == "#" and not word and (not out or out[-1][-1:] in " \t;&|("):
-            break  # a comment runs to the end of the line
-        if char == "\\" or char == "<":
-            taken = 2 if char == "\\" else _angle(line, index, state, placeholders)
-            out.append(line[index : index + taken])
-            word += line[index + 1 : index + taken] if char == "\\" else line[index : index + taken]
-            index += taken
-            continue
-        if char in " \t;&|()":
-            _word(word, state)
-            word = ""
-            _operator(char, state)
-        else:
-            state.quote = char if char in "'\"" else None
-            word += char
-        out.append(char)
-        index += 1
-    _word(word, state)
-    return "".join(out).rstrip()
+@dataclass
+class _Splitter:
+    """The commands found so far, the one being read and the scanner state."""
+
+    commands: list[Command] = field(default_factory=list)
+    current: Command | None = None
+    state: _State = field(default_factory=_State)
+
+    def heredoc_line(self, line: str) -> None:
+        """A line of a heredoc body: typed as it is; the delimiter closes the heredoc."""
+        assert self.current is not None
+        self.current.text += "\n" + line
+        delimiter, strip_tabs = self.state.heredocs[0]
+        if (line.lstrip("\t") if strip_tabs else line) == delimiter:
+            self.state.heredocs.pop(0)
+
+    def code_line(self, line: str, offset: int) -> None:
+        """A line of shell code: its code, without the comment, joins the current command."""
+        placeholders = self.current.placeholders if self.current else []
+        code = _Scanner(line, self.state, placeholders).code()
+        if self.current is None:
+            if code.strip():
+                self.current = Command(code, offset, placeholders)
+        elif code.strip() or self.state.quote:
+            self.current.text += "\n" + code
+
+    def end_line(self) -> None:
+        """Close the current command when the shell would run it after this line."""
+        command = self._complete()
+        if command is not None:
+            self.commands.append(command)
+            self.current, self.state = None, _State()
+
+    def done(self) -> list[Command]:
+        """All commands, the last one also when it is left open."""
+        if self.current is not None:
+            self.commands.append(self.current)
+        return self.commands
+
+    def _complete(self) -> Command | None:
+        """The current command if nothing keeps it open (quotes, compounds, a continuation)."""
+        if self.current is None or self.state.open:
+            return None
+        return None if self.current.text.rstrip().endswith(_CONTINUES) else self.current
 
 
-def _quoted(line: str, index: int, state: _State, placeholders: list[str]) -> int:
-    """Characters taken at ``index`` inside quotes; closes the quote at its end."""
-    char = line[index]
-    if state.quote == '"':
+@dataclass
+class _Scanner:
+    """One line outside heredoc bodies: its code without the comment, updating ``state``."""
+
+    line: str
+    state: _State
+    placeholders: list[str]
+    out: list[str] = field(default_factory=list)
+    word: str = ""
+    index: int = 0
+
+    def code(self) -> str:
+        """``line`` without its comment (quotes, keywords and heredocs go into ``state``)."""
+        self.state.previous = ""  # every line starts in command position
+        while self.index < len(self.line) and not self._at_comment():
+            taken = self._length()
+            self.out.append(self.line[self.index : self.index + taken])
+            self.index += taken
+        self._end_word()
+        return "".join(self.out).rstrip()
+
+    def _at_comment(self) -> bool:
+        """A ``#`` that starts a word outside quotes: a comment runs to the end of the line."""
+        if self.state.quote or self.line[self.index] != "#":
+            return False
+        return not self.word and self._after_separator()
+
+    def _after_separator(self) -> bool:
+        return not self.out or self.out[-1][-1:] in " \t;&|("
+
+    def _length(self) -> int:
+        """Characters taken at ``index``, with what they do to the word and the state."""
+        char = self.line[self.index]
+        if self.state.quote:
+            return self._quoted()
         if char == "\\":
+            self.word += self.line[self.index + 1 : self.index + 2]
             return 2
-        if char == "<" and (placeholder := _PLACEHOLDER.match(line, index)):
-            placeholders.append(placeholder[0])
-    if char == state.quote:
-        state.quote = None
-    return 1
+        if char == "<":
+            taken = self._angle()
+            self.word += self.line[self.index : self.index + taken]
+            return taken
+        if char in " \t;&|()":
+            self._end_word()
+            self._operator()
+        else:
+            self.state.quote = char if char in "'\"" else None
+            self.word += char
+        return 1
 
+    def _quoted(self) -> int:
+        """Characters taken inside quotes; closes the quote at its end."""
+        char = self.line[self.index]
+        if self.state.quote == '"':
+            if char == "\\":
+                return 2
+            if char == "<":
+                self._placeholder()
+        if char == self.state.quote:
+            self.state.quote = None
+        return 1
 
-def _angle(line: str, index: int, state: _State, placeholders: list[str]) -> int:
-    """Characters taken by a ``<`` outside quotes: a heredoc operator, or just the ``<``."""
-    here_string = "<" in (line[index - 1 : index], line[index + 2 : index + 3])
-    if not here_string and (heredoc := _HEREDOC.match(line, index)):
-        state.heredocs.append((heredoc[3], heredoc[1] == "-"))
-        return len(heredoc[0])
-    if line[index - 1 : index] != "<" and (placeholder := _PLACEHOLDER.match(line, index)):
-        placeholders.append(placeholder[0])
-    return 1
+    def _angle(self) -> int:
+        """Characters taken by a ``<`` outside quotes: a heredoc operator, or just the ``<``."""
+        before = self.line[self.index - 1 : self.index]
+        here_string = "<" in (before, self.line[self.index + 2 : self.index + 3])
+        if not here_string and (heredoc := _HEREDOC.match(self.line, self.index)):
+            self.state.heredocs.append((heredoc[3], heredoc[1] == "-"))
+            return len(heredoc[0])
+        if before != "<":
+            self._placeholder()
+        return 1
 
+    def _placeholder(self) -> None:
+        """Record the ``<name>`` at ``index``, if there is one."""
+        if placeholder := _PLACEHOLDER.match(self.line, self.index):
+            self.placeholders.append(placeholder[0])
 
-def _word(word: str, state: _State) -> None:
-    if not word:
-        return
-    if state.previous in _COMMAND_START:
-        if word in _OPENERS:
-            state.depth += 1
-            state.case += word == "case"
-        elif word in _CLOSERS and state.depth:
-            state.depth -= 1
-            state.case -= word == "esac" and state.case > 0
-    state.previous = word
+    def _end_word(self) -> None:
+        """Count the word just ended: a keyword in command position opens or closes a compound."""
+        word, self.word = self.word, ""
+        if not word:
+            return
+        state = self.state
+        if state.previous in _COMMAND_START:
+            if word in _OPENERS:
+                state.depth += 1
+                state.case += word == "case"
+            elif word in _CLOSERS and state.depth:
+                state.depth -= 1
+                state.case -= word == "esac" and state.case > 0
+        state.previous = word
 
-
-def _operator(char: str, state: _State) -> None:
-    if char in " \t":
-        return
-    if char == "(" and not state.case:
-        state.parens += 1
-    elif char == ")" and not state.case and state.parens:
-        state.parens -= 1
-    state.previous = char
+    def _operator(self) -> None:
+        """Count a separator at ``index``: parentheses outside ``case`` open a subshell."""
+        char = self.line[self.index]
+        if char in " \t":
+            return
+        if not self.state.case:
+            if char == "(":
+                self.state.parens += 1
+            elif char == ")" and self.state.parens:
+                self.state.parens -= 1
+        self.state.previous = char

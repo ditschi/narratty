@@ -41,9 +41,14 @@ def _outside_code(text: str) -> Iterator[int]:
 
 def _first_sentence(text: str) -> str:
     for at in _outside_code(text):
-        if text[at] in ".!?" and text[at + 1 : at + 2] == " " and text[at + 2 : at + 3][:1].isupper():
+        if text[at] in ".!?" and _capital_follows(text, at + 1):
             return text[: at + 1]
     return text
+
+
+def _capital_follows(text: str, at: int) -> bool:
+    """A space at ``at`` and a capital letter after it: the start of the next sentence."""
+    return text[at : at + 1] == " " and text[at + 1 : at + 2].isupper()
 
 
 def _without_parentheses(text: str) -> str:
