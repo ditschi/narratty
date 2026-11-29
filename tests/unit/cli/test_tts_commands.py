@@ -78,11 +78,11 @@ def test_tts_offline_without_voice(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 def test_tts_prints_clip_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_piper_voice(tmp_path / "data")
 
-    def fake_synthesize(self: object, text: str, voice: str, out: Path, options: object) -> None:
+    def fake_synthesize(text: str, voice: str, out: Path, options: object) -> None:
         write_tone(out, 750)
 
     monkeypatch.setattr("narratty.tts.piper.find_piper", lambda: ["piper"])
-    monkeypatch.setattr("narratty.tts.piper.PiperProvider.synthesize", fake_synthesize)
+    monkeypatch.setattr("narratty.tts.piper.PiperProvider.synthesize", staticmethod(fake_synthesize))
     spec = tmp_path / "demo.narratty.yaml"
     spec.write_text(
         "tts: {provider: piper}\nscenes:\n  - id: intro\n    narration: Hi there.\n", encoding="utf-8"

@@ -27,17 +27,17 @@ def _lexicon(**pairs: str) -> Lexicon:
     return Lexicon(parse_entries(pairs, "test"))
 
 
-@pytest.mark.parametrize(
-    ("text", "spoken"),
-    [
-        ("Edit .bazelrc now.", "Edit dot bay zel R C now."),
-        ("All .bazel files", "All dot bay zel files"),
-        ("See .gitignore ... done.Next 3.14", "See dot gitignore ... done.Next 3.14"),
-        ("Run bazel. Bazel builds.", "Run bay zel. bay zel builds."),
-        ("Keep file.bazel and bazelisk", "Keep file.bazel and bazelisk"),
-        ("Call bm_rat_b twice", "Call B M rat B twice"),
-    ],
-)
+WHOLE_WORDS = [
+    ("Edit .bazelrc now.", "Edit dot bay zel R C now."),
+    ("All .bazel files", "All dot bay zel files"),
+    ("See .gitignore ... done.Next 3.14", "See dot gitignore ... done.Next 3.14"),
+    ("Run bazel. Bazel builds.", "Run bay zel. bay zel builds."),
+    ("Keep file.bazel and bazelisk", "Keep file.bazel and bazelisk"),
+    ("Call bm_rat_b twice", "Call B M rat B twice"),
+]
+
+
+@pytest.mark.parametrize(("text", "spoken"), WHOLE_WORDS)
 def test_whole_words_and_leading_dots(text: str, spoken: str) -> None:
     lexicon = _lexicon(**{".bazelrc": "dot bay zel R C", "bazel": "bay zel", "bm_rat_b": "B M rat B"})
     assert lexicon.apply(text) == spoken
