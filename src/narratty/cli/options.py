@@ -143,24 +143,6 @@ class DemoOptions(SandboxOptions):
         )
 
 
-def sandbox_request(  # noqa: PLR0913 - one parameter per shared option
-    workspace_mode: WorkspaceMode | None,
-    keep_workspace: bool,
-    allow_dirty: bool,
-    network: NetworkMode | None,
-    allow_host: list[str] | None,
-    yes: bool,
-    environment: EnvironmentOptions | None = None,
-) -> SandboxRequest:
-    """The workspace, sandbox and environment options of a command that runs the demo.
-
-    Kept for ``narratty env``; new code uses :meth:`SandboxOptions.request`.
-    """
-    return SandboxOptions(workspace_mode, keep_workspace, allow_dirty, network, allow_host).request(
-        yes, environment
-    )
-
-
 DemoOptionsGroup = DemoOptions()
 """Default of a command's :class:`DemoOptions` parameter, which :func:`with_option_groups` expands."""
 

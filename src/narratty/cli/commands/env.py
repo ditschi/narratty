@@ -24,10 +24,10 @@ from narratty.cli.options import (
     NetworkOption,
     RebuildEnvOption,
     RuntimeOption,
+    SandboxOptions,
     WorkspaceMode,
     WorkspaceModeOption,
     YesOption,
-    sandbox_request,
 )
 from narratty.runtime import ResolvedRuntime, Runtime
 
@@ -108,7 +108,7 @@ def build_command(
     from narratty.ui.console import out
 
     env = EnvironmentOptions(image=env_image, rebuild=rebuild_env)
-    request = sandbox_request(None, False, False, None, None, yes, env)
+    request = SandboxOptions().request(yes, env)
     loaded, environment = _environment(spec, request)
     if environment.image is None:
         raise UsageError(
@@ -212,7 +212,8 @@ def shell_command(
     from narratty.environment import EnvironmentOptions, Launch
 
     env = EnvironmentOptions(image=env_image, rebuild=rebuild_env)
-    request = sandbox_request(workspace_mode, keep_workspace, allow_dirty, network, allow_host, yes, env)
+    options = SandboxOptions(workspace_mode, keep_workspace, allow_dirty, network, allow_host)
+    request = options.request(yes, env)
     loaded, _ = _environment(spec, request)
     where = _Where.of(runtime, image)
     if (kept := where.kept(spec)) is not None:
@@ -243,7 +244,8 @@ def up_command(
     from narratty.ui.console import out
 
     env = EnvironmentOptions(image=env_image, rebuild=rebuild_env)
-    request = sandbox_request(workspace_mode, False, allow_dirty, network, allow_host, yes, env)
+    options = SandboxOptions(workspace_mode, allow_dirty=allow_dirty, network=network, allow_host=allow_host)
+    request = options.request(yes, env)
     _loaded, environment = _environment(spec, request)
     if environment.container is not None:
         raise UsageError("the environment is a running container already; there is nothing to start")
