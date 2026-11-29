@@ -1,5 +1,7 @@
 """``narratty render``: record the silent video only."""
 
+# aihealth: disable=excess_arguments -- typer command: each parameter is one of its CLI options
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,40 +10,24 @@ import typer
 
 from narratty.cli.arguments import SpecArgument
 from narratty.cli.options import (
-    AllowDirtyOption,
-    AllowHostOption,
+    DemoOptions,
+    DemoOptionsGroup,
     EndCardOption,
-    EnvImageOption,
     IgnoreExitOption,
     ImageOption,
-    KeepEnvOption,
-    KeepWorkspaceOption,
-    NetworkMode,
-    NetworkOption,
-    NoEnvOption,
     OfflineOption,
-    RebuildEnvOption,
     RuntimeOption,
-    WorkspaceMode,
-    WorkspaceModeOption,
     YesOption,
-    sandbox_request,
+    with_option_groups,
 )
 from narratty.runtime import Runtime
 
 
+@with_option_groups
 def render_command(
     spec: Path = SpecArgument,
     output: Path | None = typer.Option(None, "--output", "-o", help="Where to write the silent video."),
-    workspace_mode: WorkspaceMode | None = WorkspaceModeOption,
-    keep_workspace: bool = KeepWorkspaceOption,
-    allow_dirty: bool = AllowDirtyOption,
-    network: NetworkMode | None = NetworkOption,
-    allow_host: list[str] | None = AllowHostOption,
-    env_image: str | None = EnvImageOption,
-    no_env: bool = NoEnvOption,
-    keep_env: bool = KeepEnvOption,
-    rebuild_env: bool = RebuildEnvOption,
+    demo: DemoOptions = DemoOptionsGroup,
     ignore_exit: bool = IgnoreExitOption,
     yes: bool = YesOption,
     end_card: bool | None = EndCardOption,
@@ -59,27 +45,26 @@ def render_command(
         work_directory,
         workspace_for,
     )
+    from narratty.cli.progress import exit_if_delegated
     from narratty.container import delegate
     from narratty.end_card import container_flag
-    from narratty.environment import EnvironmentOptions
     from narratty.paths import host_path
     from narratty.ui.console import err
 
     video = (output or default_output(spec, ".silent.mp4")).resolve()
-    env = EnvironmentOptions(no_env, env_image, keep_env, rebuild_env)
-    request = sandbox_request(workspace_mode, keep_workspace, allow_dirty, network, allow_host, yes, env)
-    code = delegate(
-        "render",
-        spec,
-        runtime=runtime,
-        image=image,
-        output=video,
-        extra_args=[container_flag(spec, end_card), *(["--ignore-exit"] if ignore_exit else [])],
-        sandbox=request,
-        ignore_exit=ignore_exit,
+    request = demo.demo_request(yes)
+    exit_if_delegated(
+        delegate(
+            "render",
+            spec,
+            runtime=runtime,
+            image=image,
+            output=video,
+            extra_args=[container_flag(spec, end_card), *(["--ignore-exit"] if ignore_exit else [])],
+            sandbox=request,
+            ignore_exit=ignore_exit,
+        )
     )
-    if code is not None:
-        raise typer.Exit(code)
     with err.status("synthesizing narration"):
         planned = plan(spec, offline=offline, end_card=end_card)
     from narratty.spec.compile import located

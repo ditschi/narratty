@@ -24,11 +24,10 @@ def init_command(
     import os
 
     from narratty import __version__
-    from narratty.spec.loader import is_markdown
     from narratty.spec.template import render_markdown_template, render_template
     from narratty.ui.console import err
 
-    if markdown is not None and not (markdown.is_file() and is_markdown(markdown)):
+    if markdown is not None and not _is_markdown_doc(markdown):
         raise UsageError(f"{markdown} is not a Markdown doc", hint="Pass an existing .md file to --markdown.")
     path = path or Path(f"{markdown.stem}.narratty.yaml" if markdown else "demo.narratty.yaml")
     if path.exists() and not force:
@@ -41,3 +40,10 @@ def init_command(
         text = render_markdown_template(__version__, doc)
     path.write_text(text, encoding="utf-8")
     err.print(f"wrote {path}", highlight=False)
+
+
+def _is_markdown_doc(path: Path) -> bool:
+    """Whether ``path`` is an existing Markdown file."""
+    from narratty.spec.loader import is_markdown
+
+    return path.is_file() and is_markdown(path)
