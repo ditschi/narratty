@@ -516,13 +516,13 @@ def test_fast_render_places_cues_after_the_filled_pauses(
     fake = FakeVhs(monkeypatch, [(0, None)])
     monkeypatch.setattr(Path, "replace", lambda self, target: target)
     recorded: dict[str, dict[str, int]] = {}
-    shift = pauses.shift_positions
+    shift = pauses.Stills.shifted
 
-    def spy(positions: dict[str, int], *args: Any) -> dict[str, int]:
+    def spy(stills: pauses.Stills, positions: dict[str, int]) -> dict[str, int]:
         recorded["positions"] = dict(positions)
-        return shift(positions, *args)
+        return shift(stills, positions)
 
-    monkeypatch.setattr(pauses, "shift_positions", spy)
+    monkeypatch.setattr(pauses.Stills, "shifted", spy)
     spec = tmp_path / "demo.narratty.yaml"
     actions = "enter, {overlay: Before}, {hold: auto}, {overlay: After}]}]"
     spec.write_text(FAST_SPEC.replace("enter]}]", actions), encoding="utf-8")
