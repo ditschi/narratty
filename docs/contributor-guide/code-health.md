@@ -198,7 +198,15 @@ Mit zwei Configs (PR #71, Testcode ohne Primitive Obsession): Produktivcode **5.
 (111 Dateien, 13.781 Codezeilen; 57 healthy, 49 warning, 5 alert), Tests **9.35**
 (85 Dateien, 9.119 Codezeilen; 77 healthy, 8 warning).
 
-Nachher: offen, die Refactorings in Richtung 10 warten auf die Freigabe des Owners.
+Nachher (Refactoring-PR `refactor/code-health-10`, ein PR auf Wunsch des Owners): Produktivcode
+**10.00** (136 Dateien, 15.116 Codezeilen), Tests **10.00** (89 Dateien), kein Fund. Verhalten
+unverändert (CLI-Hilfe, Schema, Kompilate, Tapes, Cache-Keys, Docker-Aufrufe gegen `main`
+verglichen; 1105 Unit-Tests grün). Große Module sind aufgeteilt (`build.py` → `narratty.pipeline`,
+`spec/model.py` → `base`/`actions`/`visuals`/`entries`, `spec/markdown/scenes.py` → zehn Module).
+Verbleibend: 22 begründete dateiweite Suppressions, 16 × Primitive Obsession (Module, die von Natur
+aus Text, Millisekunden, Bytes oder Rohwerte verarbeiten, sowie ein Fehlalarm bei `re.Match[str]`)
+und 6 × Excess Arguments in Typer-Befehlen, deren Parameter die CLI-Optionen sind (einmal zusätzlich
+Code Duplication für die gemeinsamen Optionsdeklarationen von `env shell` und `env up`).
 
 ### 8. Skills
 
