@@ -4,7 +4,7 @@ scene markers placed, cached footage joined."""
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -16,7 +16,7 @@ from narratty.pipeline.site import collect_exit_log, fresh_exit_log, placement_f
 from narratty.render import media, timelapse
 
 if TYPE_CHECKING:
-    from narratty.render.pauses import Insert, JobWatch, Pause
+    from narratty.render.pauses import JobWatch, Pause, Stills
     from narratty.render.scene_cache import SceneRecording
     from narratty.render.script import HelperPlacement
     from narratty.render.tape import Tape
@@ -104,7 +104,7 @@ class _Filled:
     """The recording with its pauses filled, and the frames inserted for that."""
 
     video: Path
-    inserts: list[Insert]
+    stills: Stills
 
 
 @dataclass(frozen=True)
@@ -158,7 +158,7 @@ def render_silent(
         return None
     recording = _restore_dropped_frames(take, vhs.log) if take.marks else take.recording
     recorded = media.probe(recording)
-    filled = _fill_pauses(take, vhs, vhs.jobs, recording) if vhs.jobs is not None else _Filled(recording, [])
+    filled = _fill_pauses(take, vhs, recording, recorded)
     return _place_markers(take, vhs, filled, recorded)
 
 
@@ -226,7 +226,7 @@ def _run_tape(
         take.tape_path,
         site.workspace.path,
         extra_env=extra_env,
-        on_line=_progress_watch(jobs) if jobs else None,
+        on_line=jobs.on_line if jobs else None,
     )
     return vhs_log, jobs
 
@@ -240,8 +240,6 @@ def _place_markers(
     take: _Take, vhs: _Vhs, filled: _Filled, recorded: media.MediaInfo
 ) -> timelapse.Layout | None:
     """Find the scene markers and finish the video; None without (usable) markers."""
-    from narratty.render.pauses import shift_positions
-
     if take.marks is None:
         return None
     found = _marker_positions(
@@ -250,7 +248,7 @@ def _place_markers(
     if found is None:
         filled.video.replace(take.video)
         return None
-    positions = shift_positions(found, filled.inserts, recorded.frame_rate)
+    positions = filled.stills.shifted(found)
     if take.options.reuse is not None:
         fresh = take.options.reuse.fresh
         fresh.video, fresh.positions = filled.video, dict(positions)
@@ -339,41 +337,25 @@ def _prefix_parts(prefix: SceneRecording, framerate: int) -> tuple[list[tuple[Pa
     return parts, output_frames
 
 
-def _progress_watch(jobs: JobWatch) -> Callable[[media.LogLine, int], None]:
-    """``on_line`` for :func:`media.run_vhs`: tells ``jobs`` about each progress line."""
-    count = 0
+def _fill_pauses(take: _Take, vhs: _Vhs, recording: Path, recorded: media.MediaInfo) -> _Filled:
+    """The recording with its shortened pauses filled with still frames (as it is unless fast)."""
+    from narratty.render.pauses import Recorded, Stills, plan_stills
 
-    def on_line(line: media.LogLine, vhs_pid: int) -> None:
-        nonlocal count
-        if media.is_progress(line):
-            jobs(count, vhs_pid)
-            count += 1
-
-    return on_line
-
-
-def _fill_pauses(take: _Take, vhs: _Vhs, jobs: JobWatch, recorded: Path) -> _Filled:
-    """The recording with its shortened pauses filled with still frames."""
-    from narratty.render.pauses import pause_ends_ms, plan_stills
-
-    tape = vhs.tape
+    if vhs.jobs is None:
+        return _Filled(recording, Stills(recorded.frame_rate))
     video = take.site.work / "filled.mp4" if take.marks else take.video
-    info = media.probe(recorded)
-    printed = [(line.at, line.text.strip()) for line in vhs.log if media.is_progress(line)]
-    ends = pause_ends_ms(tape.commands, tape.pauses, printed, info.duration_ms)
-    inserts, moving = plan_stills(tape.pauses, ends, media.freezes(recorded), info.frame_rate)
-    moving += [pause for pause in tape.pauses if jobs.busy(pause) and pause not in moving]
-    _check_still(take, moving)
+    stills = plan_stills(vhs.tape, Recorded(vhs.log, recorded, media.freezes(recording)), vhs.jobs)
+    _check_still(take, stills.moving)
     media.repeat_frames(
-        recorded,
-        [(insert.frame, insert.count) for insert in inserts],
+        recording,
+        [(insert.frame, insert.count) for insert in stills.inserts],
         video,
         fast=take.planned.draft,
     )
-    return _Filled(video, inserts)
+    return _Filled(video, stills)
 
 
-def _check_still(take: _Take, moving: list[Pause]) -> None:
+def _check_still(take: _Take, moving: Sequence[Pause]) -> None:
     """Fail when the screen moved at the end of a pause; a draft only logs it."""
     if not moving:
         return

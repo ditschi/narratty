@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from narratty.errors import OutputError
-from narratty.render.cast import record
+from narratty.render.cast import ShellSetup, record
 from narratty.render.outputs import Submitted, captured, check, matches, plain_lines, problems
 from narratty.render.script import build_script
 from narratty.spec.loader import parse_spec
@@ -89,8 +89,9 @@ def test_recorded_output_is_compared(tmp_path: Path) -> None:
     recording = record(
         build_script(spec, build_timeline(spec, {})),
         terminal=spec.terminal,
-        cwd=tmp_path,
-        env={key: value for key, value in os.environ.items() if key != "PROMPT_COMMAND"},
+        setup=ShellSetup(
+            tmp_path, {key: value for key, value in os.environ.items() if key != "PROMPT_COMMAND"}
+        ),
         title="T",
         fast=True,
     )

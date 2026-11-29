@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from narratty.errors import RenderError
-from narratty.render.cast import ScreenText, ctrl_char, record, terminal_size
+from narratty.render.cast import ScreenText, ShellSetup, ctrl_char, record, terminal_size
 from narratty.render.script import build_script
 from narratty.spec.loader import parse_spec
 from narratty.spec.model import Terminal
@@ -39,7 +39,10 @@ def _record(text: str, tmp_path: Path, audio_ms: int = 200) -> tuple[list[list[o
     spec = parse_spec(text, tmp_path / "t.narratty.yaml")
     timeline = build_timeline(spec, {"greet": audio_ms})
     recording = record(
-        build_script(spec, timeline), terminal=spec.terminal, cwd=tmp_path, env=os.environ, title="T"
+        build_script(spec, timeline),
+        terminal=spec.terminal,
+        setup=ShellSetup(tmp_path, os.environ),
+        title="T",
     )
     lines = recording.cast.splitlines()
     header = json.loads(lines[0])
@@ -145,7 +148,10 @@ scenes:
     )
     timeline = build_timeline(spec, {"fast": 600})
     recording = record(
-        build_script(spec, timeline), terminal=spec.terminal, cwd=tmp_path, env=os.environ, title="T"
+        build_script(spec, timeline),
+        terminal=spec.terminal,
+        setup=ShellSetup(tmp_path, os.environ),
+        title="T",
     )
     starts = recording.scene_starts_ms
     assert starts["next"] - starts["fast"] >= 590, "held until the narration ends"
@@ -179,8 +185,7 @@ def _record_timed(
     recording = record(
         build_script(spec, timeline),
         terminal=spec.terminal,
-        cwd=tmp_path,
-        env=os.environ,
+        setup=ShellSetup(tmp_path, os.environ),
         title="T",
         fast=True,
     )
@@ -279,8 +284,7 @@ def test_record_measures_how_long_each_command_ran(tmp_path: Path) -> None:
     recording = record(
         build_script(spec, build_timeline(spec, {})),
         terminal=spec.terminal,
-        cwd=tmp_path,
-        env=os.environ,
+        setup=ShellSetup(tmp_path, os.environ),
         title="T",
     )
     took = {line: ms for line, ms in recording.took_ms if line}
@@ -303,8 +307,7 @@ def test_record_measures_commands_without_job_control(tmp_path: Path) -> None:
     recording = record(
         build_script(spec, build_timeline(spec, {})),
         terminal=spec.terminal,
-        cwd=tmp_path,
-        env={**os.environ, "HOME": str(tmp_path)},
+        setup=ShellSetup(tmp_path, {**os.environ, "HOME": str(tmp_path)}),
         title="T",
     )
     took = {line: ms for line, ms in recording.took_ms if line}

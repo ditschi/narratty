@@ -62,7 +62,7 @@ def failed_scene(tape: Path, log: str) -> str | None:
 
 def vhs_timeout(tape: Path, log: str) -> RenderError | None:
     """The error for a VHS ``Wait`` that timed out, naming its scene; None for other failures."""
-    from narratty.render.cast import wait_timeout
+    from narratty.render.cast import TimedOutWait
 
     found = _VHS_TIMEOUT.search(log)
     if found is None:
@@ -73,4 +73,4 @@ def vhs_timeout(tape: Path, log: str) -> RenderError | None:
     if found.group(1) == "Screen":
         rest = log[found.end() :].split('" to match ', 1)[0]
         pattern = rest
-    return wait_timeout(timeout_ms, pattern, failed_scene(tape, log))
+    return TimedOutWait(timeout_ms, pattern, failed_scene(tape, log)).error()

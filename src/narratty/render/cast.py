@@ -21,7 +21,7 @@ import subprocess
 import termios
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -295,12 +295,13 @@ class Recorder:
 
     def _type(self, step: Type) -> None:
         self._typed += step.text
-        self._keys(list(step.text), step.speed_ms)
+        self._keys(step)
 
     def _ctrl(self, step: Ctrl) -> None:
         self._typed = ""
         self._pending = []  # stopped by hand: how long it ran says nothing
-        self._keys([ctrl_char(step.char)], 0)
+        self.send(ctrl_char(step.char))
+        self.pump(0)
 
     def _sleep(self, step: Sleep) -> None:
         if self._may_skip(step):
@@ -311,17 +312,21 @@ class Recorder:
     def _section(self, step: Mark | TimelapseEnd | Cue) -> None:
         """Scene starts, timelapse ends and cues: remember when they happened."""
         match step:
-            case Mark(scene_id, hidden, timelapse, fast):
-                self.scene = scene_id
-                self._scene_fast = self.fast if fast is None else fast
-                if scene_id is not None and not hidden:
-                    self.mark(scene_id)
-                    if timelapse:
-                        self.speed_up(timelapse)
+            case Mark():
+                self._start_scene(step)
             case TimelapseEnd():
                 self._end_timelapse(step)
             case Cue(label):
                 self.cues[label] = self.now()
+
+    def _start_scene(self, start: Mark) -> None:
+        """A section starts with its own ``fast``; a visible scene gets a marker, a timelapse sped-up time."""
+        self.scene = start.scene_id
+        self._scene_fast = self.fast if start.fast is None else start.fast
+        if start.scene_id is not None and not start.hidden:
+            self.mark(start.scene_id)
+            if start.timelapse:
+                self.speed_up(start.timelapse)
 
     def _end_timelapse(self, end: TimelapseEnd) -> None:
         """Back to real time; hold the last frame until the scene's narration is done."""
@@ -387,24 +392,26 @@ class Recorder:
                     return True
         return False
 
-    def _keys(self, keys: Sequence[str], speed_ms: int) -> None:
+    def _keys(self, step: Type | Press) -> None:
+        """Send the step's keystrokes (its text, or its key ``count`` times), ``speed_ms`` apart."""
+        keys = list(step.text) if isinstance(step, Type) else [KEYS[step.key]] * (step.count or 1)
         for key in keys:
             self.send(key)
-            self.pump(speed_ms / 1000)
+            self.pump(step.speed_ms / 1000)
 
     def _press(self, step: Press) -> None:
         """Press the key; for Enter, note the line it submits and where its output starts."""
-        key, speed_ms, count = step.key, step.speed_ms, step.count or 1
-        if key != "Enter":
-            self._keys([KEYS[key]] * count, speed_ms)
+        if step.key != "Enter":
+            self._keys(step)
             return
-        for _ in range(count):
+        once = replace(step, count=1)
+        for _ in range(step.count or 1):
             self.enters.append((self._typed.strip(), self._raw_length))
             self._entered = len(self.raw)
             self._typed = ""
             self._pending.append((len(self.took), self._clock(), False))
             self.took.append(None)
-            self._keys([KEYS[key]], speed_ms)
+            self._keys(once)
 
     def _wait(self, step: WaitScreen) -> None:
         pattern, timeout_ms, line = step.pattern, step.timeout_ms, step.line
@@ -424,7 +431,7 @@ class Recorder:
         if error and not regex.search(self.screen.text):
             raise RenderError(error.group(1).strip(), scene=self.scene)
         if not found:
-            raise wait_timeout(timeout_ms, None if line else pattern, self.scene)
+            raise TimedOutWait(timeout_ms, None if line else pattern, self.scene).error()
 
     def _prompt_was_back(self) -> bool:
         """Whether a line printed since the last Enter started with the prompt and the
@@ -441,23 +448,32 @@ class Recorder:
 PATTERN_HINT = "Check the pattern against the command's output, or raise wait.timeout_ms."
 
 
-def wait_timeout(timeout_ms: int, pattern: str | None, scene: str | None) -> RenderError:
-    """The error for a ``wait`` that timed out; ``pattern`` None: it waited for the prompt."""
-    where = f" in scene {scene!r}" if scene else ""
-    if pattern is None:
+@dataclass(frozen=True)
+class TimedOutWait:
+    """A ``wait`` that timed out: how long it waited, for what (``pattern`` None: for the
+    prompt to come back), and in which scene."""
+
+    timeout_ms: int
+    pattern: str | None
+    scene: str | None
+
+    def error(self) -> RenderError:
+        """The error that reports it."""
+        where = f" in scene {self.scene!r}" if self.scene else ""
+        if self.pattern is None:
+            return RenderError(
+                f"timed out after {self.timeout_ms} ms{where} waiting for the prompt to come back",
+                hint="The command may still run (a server, a pager, a question for input): stop it "
+                "with `C-c`, send it to the background with its output redirected, or raise "
+                "wait.timeout_ms. Late output from a background job hides the prompt: redirect it "
+                "(`server > server.log &`).",
+                scene=self.scene,
+            )
         return RenderError(
-            f"timed out after {timeout_ms} ms{where} waiting for the prompt to come back",
-            hint="The command may still run (a server, a pager, a question for input): stop it "
-            "with `C-c`, send it to the background with its output redirected, or raise "
-            "wait.timeout_ms. Late output from a background job hides the prompt: redirect it "
-            "(`server > server.log &`).",
-            scene=scene,
+            f"timed out after {self.timeout_ms} ms{where} waiting for the screen to match /{self.pattern}/",
+            hint=PATTERN_HINT,
+            scene=self.scene,
         )
-    return RenderError(
-        f"timed out after {timeout_ms} ms{where} waiting for the screen to match /{pattern}/",
-        hint=PATTERN_HINT,
-        scene=scene,
-    )
 
 
 def _take_terminal() -> None:
@@ -480,17 +496,20 @@ class Recording:
     """Each line submitted with Enter and how long its command ran (None: not seen to end)."""
 
 
+@dataclass(frozen=True)
+class ShellSetup:
+    """Where the recorded shell starts: its directory and environment, and which shell
+    (a key of ``SHELL_ARGV``; default: ``terminal.shell``)."""
+
+    cwd: Path
+    env: Mapping[str, str]
+    shell: str | None = None
+
+
 def record(
-    steps: Sequence[Step],
-    *,
-    terminal: Terminal,
-    cwd: Path,
-    env: Mapping[str, str],
-    title: str,
-    fast: bool = False,
-    shell: str | None = None,
+    steps: Sequence[Step], *, terminal: Terminal, setup: ShellSetup, title: str, fast: bool = False
 ) -> Recording:
-    """Run ``steps`` in ``shell`` (default: ``terminal.shell``) inside ``cwd``; returns the asciicast.
+    """Run ``steps`` in the shell ``setup`` describes; returns the asciicast.
 
     ``fast`` skips the rest of a pause longer than ``SETTLE_MS`` once the output has been
     quiet for ``STILL_MS``; the recording's clock moves on as if it had waited.
@@ -498,10 +517,9 @@ def record(
     from narratty.render.outputs import captured
 
     cols, rows = terminal_size(terminal)
-    shell_env = {**env, "TERM": "xterm-256color", "COLUMNS": str(cols), "LINES": str(rows)}
-    recorder = Recorder(
-        Shell(SHELL_ARGV[shell or terminal.shell], cols, rows, cwd, shell_env, terminal.prompt), fast=fast
-    )
+    shell_env = {**setup.env, "TERM": "xterm-256color", "COLUMNS": str(cols), "LINES": str(rows)}
+    argv = SHELL_ARGV[setup.shell or terminal.shell]
+    recorder = Recorder(Shell(argv, cols, rows, setup.cwd, shell_env, terminal.prompt), fast=fast)
     try:
         for step in steps:
             recorder.run(step)
