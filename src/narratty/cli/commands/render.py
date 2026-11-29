@@ -51,6 +51,8 @@ def render_command(
 ) -> None:
     """Synthesize the narration (for timing) and record the silent video with VHS."""
     from narratty.build import (
+        RecordingSite,
+        RenderOptions,
         check_exits,
         default_output,
         environment_bridge,
@@ -91,6 +93,6 @@ def render_command(
         workspace_for(planned, request.workspace, request) as ws,
         environment_bridge(planned, ws, request) as bridge,
     ):
-        render_silent(planned, video, work, ws.path, bridge, request=request, align=False)
+        render_silent(planned, video, RecordingSite(work, ws, bridge, request), RenderOptions(align=False))
         check_exits(planned, work, video, ignore_exit=ignore_exit)
     err.print(f"[green]wrote[/] {host_path(video)}", highlight=False, soft_wrap=True)

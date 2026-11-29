@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from narratty.build import BuildResult
+from narratty.build import BuildOptions, BuildResult
 from narratty.cli.app import app
 from narratty.errors import SyncError, UsageError
 from narratty.tts.base import TtsProvider
@@ -93,7 +93,8 @@ def test_render_writes_the_silent_video(spec: Path, monkeypatch: pytest.MonkeyPa
 
 def test_build_reports_drift(spec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_build(spec_path: Path, output: Path | None, **kwargs: object) -> BuildResult:
-        assert kwargs["max_drift"] == 0.05
+        options = kwargs["options"]
+        assert isinstance(options, BuildOptions) and options.max_drift == 0.05
         return BuildResult(spec_path.with_suffix(".mp4"), 10000, 9800, ())
 
     monkeypatch.setattr("narratty.build.build", fake_build)
@@ -163,8 +164,9 @@ def test_plan_draft_starts_no_container(spec: Path, monkeypatch: pytest.MonkeyPa
 
 def test_build_draft_passes_its_options(spec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_build(spec_path: Path, output: Path | None, **kwargs: object) -> BuildResult:
-        assert kwargs["draft"] is True
-        assert kwargs["subtitles"] == "track"
+        options = kwargs["options"]
+        assert isinstance(options, BuildOptions) and options.draft is True
+        assert options.subtitles == "track"
         return BuildResult(spec_path.with_name("demo.draft.mp4"), 10000, 10000, ())
 
     monkeypatch.setattr("narratty.build.build", fake_build)
@@ -198,7 +200,9 @@ def test_scene_cache_flags_are_forwarded(spec: Path, monkeypatch: pytest.MonkeyP
     calls: list[dict[str, object]] = []
 
     def fake_build(spec_path: Path, output: Path | None, **kwargs: object) -> BuildResult:
-        calls.append(kwargs)
+        options = kwargs["options"]
+        assert isinstance(options, BuildOptions)
+        calls.append(vars(options))
         return BuildResult(spec_path.with_suffix(".mp4"), 1000, 1000, ())
 
     monkeypatch.setattr("narratty.build.build", fake_build)

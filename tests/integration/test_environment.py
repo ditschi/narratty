@@ -6,12 +6,13 @@ import json
 import os
 import shutil
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
 
-from narratty.build import CastOutputs, WorkspaceOptions, build, build_cast
+from narratty.build import BuildOptions, CastOptions, CastOutputs, WorkspaceOptions, build, build_cast
 from narratty.cli.app import app
 from narratty.container import SandboxRequest
 from narratty.render import media
@@ -23,6 +24,7 @@ pytestmark = [
 ]
 
 IMAGE = os.environ.get("NARRATTY_TEST_ENV_IMAGE", "debian:trixie-slim")
+IN_RW = CastOptions(workspace=WorkspaceOptions(mode="rw"))
 
 SPEC = f"""\
 meta: {{title: Environment}}
@@ -46,7 +48,7 @@ def _spec(tmp_path: Path) -> Path:
 
 
 def test_cast_natively(tmp_path: Path) -> None:
-    result = build_cast(_spec(tmp_path), workspace=WorkspaceOptions(mode="rw"), sandbox=SandboxRequest())
+    result = build_cast(_spec(tmp_path), options=IN_RW, sandbox=SandboxRequest())
     events = [json.loads(line) for line in CastOutputs(result.output).cast.read_text().splitlines()[1:]]
     output = "".join(e[2] for e in events if e[1] == "o")
     assert "Created with narratty" in output, "the card is drawn outside the environment"
@@ -60,13 +62,13 @@ def test_exit_codes_are_checked_in_the_environment(tmp_path: Path) -> None:
     run = "      - run: test -e nothing-here\n"
     spec.write_text(SPEC.replace("      - wait", run + "      - wait"), encoding="utf-8")
     with pytest.raises(CommandError, match="`test -e nothing-here` exited with 1"):
-        build_cast(spec, workspace=WorkspaceOptions(mode="rw"), sandbox=SandboxRequest())
-    build_cast(spec, workspace=WorkspaceOptions(mode="rw"), sandbox=SandboxRequest(), ignore_exit=True)
+        build_cast(spec, options=IN_RW, sandbox=SandboxRequest())
+    build_cast(spec, options=replace(IN_RW, ignore_exit=True), sandbox=SandboxRequest())
 
 
 @pytest.mark.skipif(not all(shutil.which(t) for t in ("vhs", "ttyd")), reason="needs vhs and ttyd")
 def test_video_natively(tmp_path: Path) -> None:
-    result = build(_spec(tmp_path), workspace=WorkspaceOptions(mode="rw"), sandbox=SandboxRequest())
+    result = build(_spec(tmp_path), options=BuildOptions(workspace=IN_RW.workspace), sandbox=SandboxRequest())
     info = media.probe(result.output)
     assert info.has_video and info.has_audio
     assert (tmp_path / "made-in-env").is_file()
@@ -110,7 +112,8 @@ def test_packages_and_setup(tmp_path: Path) -> None:
 
 
 def _cast_output(spec: Path, mode: str = "rw") -> str:
-    result = build_cast(spec, workspace=WorkspaceOptions(mode=mode), sandbox=SandboxRequest(assume_yes=True))
+    options = CastOptions(workspace=WorkspaceOptions(mode=mode))
+    result = build_cast(spec, options=options, sandbox=SandboxRequest(assume_yes=True))
     events = [json.loads(line) for line in CastOutputs(result.output).cast.read_text().splitlines()[1:]]
     return "".join(e[2] for e in events if e[1] == "o")
 
@@ -225,7 +228,7 @@ def test_diff_without_git_in_the_image_says_so(tmp_path: Path) -> None:
     spec = tmp_path / "demo.narratty.yaml"
     spec.write_text(SPEC.replace("      - wait", "      - diff\n      - wait"), encoding="utf-8")
     with pytest.raises(RenderError, match="the diff action needs git in the project environment"):
-        build_cast(spec, workspace=WorkspaceOptions(mode="rw"), sandbox=SandboxRequest())
+        build_cast(spec, options=IN_RW, sandbox=SandboxRequest())
 
 
 def test_editor_layout_in_a_running_container_needs_its_tools_there(tmp_path: Path) -> None:
@@ -247,6 +250,6 @@ def test_editor_layout_in_a_running_container_needs_its_tools_there(tmp_path: Pa
             encoding="utf-8",
         )
         with pytest.raises(RenderError, match="the editor layout needs tmux in the project environment"):
-            build_cast(spec, workspace=WorkspaceOptions(mode="rw"), sandbox=SandboxRequest(assume_yes=True))
+            build_cast(spec, options=IN_RW, sandbox=SandboxRequest(assume_yes=True))
     finally:
         subprocess.run(["docker", "rm", "--force", name], check=False, capture_output=True)

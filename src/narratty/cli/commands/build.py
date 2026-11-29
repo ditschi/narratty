@@ -113,7 +113,7 @@ def build_command(
     image: str | None = ImageOption,
 ) -> None:
     """Build the narrated video (or asciicast)."""
-    from narratty.build import build, build_cast, default_output
+    from narratty.build import BuildOptions, build, build_cast, default_output
     from narratty.container import delegate
     from narratty.end_card import container_flag
     from narratty.environment import EnvironmentOptions
@@ -165,38 +165,23 @@ def build_command(
             status.update(message)
             err.print(f"[dim]{message}[/]", highlight=False, soft_wrap=True)
 
-        if cast:
-            result = build_cast(
-                spec,
-                output,
-                work_dir=work_dir,
-                offline=offline,
-                workspace=request.workspace,
-                end_card=end_card,
-                subtitles=subtitles.value if subtitles else None,
-                fast=fast,
-                ignore_exit=ignore_exit,
-                sandbox=request,
-                log=log,
-            )
+        options = BuildOptions(
+            work_dir=work_dir,
+            offline=offline,
+            max_drift=max_drift,
+            workspace=request.workspace,
+            end_card=end_card,
+            subtitles=subtitles.value if subtitles else None,
+            draft=draft,
+            fast=fast,
+            ignore_exit=ignore_exit,
+            scene_cache=scene_cache,
+            refresh_scene_cache=refresh_scene_cache,
+        )
+        if cast:  # a cast takes the options it shares with an mp4 (CastOptions)
+            result = build_cast(spec, output, options=options, sandbox=request, log=log)
         else:
-            result = build(
-                spec,
-                output,
-                work_dir=work_dir,
-                offline=offline,
-                max_drift=max_drift,
-                workspace=request.workspace,
-                end_card=end_card,
-                subtitles=subtitles.value if subtitles else None,
-                draft=draft,
-                fast=fast,
-                ignore_exit=ignore_exit,
-                sandbox=request,
-                log=log,
-                scene_cache=scene_cache,
-                refresh_scene_cache=refresh_scene_cache,
-            )
+            result = build(spec, output, options=options, sandbox=request, log=log)
     err.print(
         f"{'cast' if cast else 'video'} {result.video_ms / 1000:.2f}s, "
         f"planned {result.expected_ms / 1000:.2f}s ({result.drift:+.1%})",

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from narratty.build import WorkspaceOptions, build
+from narratty.build import BuildOptions, WorkspaceOptions, build
 from narratty.cli.app import app
 from narratty.errors import CommandError
 from narratty.render import media
@@ -55,7 +55,9 @@ def spec(tmp_path: Path) -> Path:
 
 
 def test_build_produces_a_synced_video(spec: Path, tmp_path: Path) -> None:
-    result = build(spec, work_dir=tmp_path / "work", workspace=WorkspaceOptions(mode="rw"))
+    result = build(
+        spec, options=BuildOptions(work_dir=tmp_path / "work", workspace=WorkspaceOptions(mode="rw"))
+    )
     info = media.probe(result.output)
     assert info.has_video and info.has_audio
     assert abs(result.drift) < 0.05, f"video {result.video_ms} ms vs plan {result.expected_ms} ms"
@@ -96,7 +98,7 @@ def test_slow_commands_move_only_their_own_scene(tmp_path: Path) -> None:
     path.write_text(SLOW_SPEC, encoding="utf-8")
     work = tmp_path / "work"
     # About 4 s longer than planned: linear stretching would fail the default 10% drift.
-    result = build(path, work_dir=work, workspace=WorkspaceOptions(mode="rw"))
+    result = build(path, options=BuildOptions(work_dir=work, workspace=WorkspaceOptions(mode="rw")))
     assert result.drift > 0.10 and result.overruns == ()
     assert "# cue: narration:after" in (work / "scene.tape").read_text(encoding="utf-8")
     planned = plan(path).timeline
@@ -163,12 +165,16 @@ def test_build_reuses_scene_prefix_and_invalidates_changed_scenes(
     monkeypatch.setattr("narratty.build.plan", no_tts)
     options = WorkspaceOptions("rw", allow_dirty=True)
     logs: list[str] = []
-    build(path, workspace=options, scene_cache=True, max_drift=0.3, log=logs.append)
+    build(path, options=BuildOptions(workspace=options, scene_cache=True, max_drift=0.3), log=logs.append)
     entries = list((tmp_path / "cache" / "scenes" / "keys").glob("*.json"))
     assert entries, f"first build did not store scene entries: {logs}"
     path.write_text(text.replace("echo old", "echo new"), encoding="utf-8")
     work = tmp_path / "work"
-    result = build(path, workspace=options, work_dir=work, scene_cache=True, max_drift=0.3, log=logs.append)
+    result = build(
+        path,
+        options=BuildOptions(workspace=options, work_dir=work, scene_cache=True, max_drift=0.3),
+        log=logs.append,
+    )
     assert any("reusing 2 cached scenes" in line for line in logs), "\n".join(logs)
     assert "# scene: first" not in (work / "scene.tape").read_text(encoding="utf-8")
     assert '0\ttest "$CACHE_TEST" = ready' in (work / "exits.log").read_text(encoding="utf-8")
@@ -179,7 +185,7 @@ def test_build_reuses_scene_prefix_and_invalidates_changed_scenes(
     )
     logs.clear()
     with pytest.raises(CommandError):
-        build(path, workspace=options, scene_cache=True, max_drift=0.3, log=logs.append)
+        build(path, options=BuildOptions(workspace=options, scene_cache=True, max_drift=0.3), log=logs.append)
     assert not any("reusing" in line for line in logs)
 
 
@@ -201,11 +207,11 @@ def test_end_card_shows_the_qr_code(tmp_path: Path) -> None:
         "scenes:\n  - id: hi\n    actions: [{type_command: 'echo hi'}, enter, {hold: 500}]\n",
         encoding="utf-8",
     )
-    result = build(spec, end_card=True)
+    result = build(spec, options=BuildOptions(end_card=True))
     assert abs(result.drift) < 0.05
     assert _last_frame_white_share(result.output) > 0.1, "the white QR code fills the last frame"
     work = tmp_path / "plain"
-    plain_result = build(spec, tmp_path / "plain.mp4", work_dir=work, end_card=False)
+    plain_result = build(spec, tmp_path / "plain.mp4", options=BuildOptions(work_dir=work, end_card=False))
     assert result.expected_ms - plain_result.expected_ms == 2000
     assert _last_frame_white_share(plain_result.output) < 0.01
     assert "end card" not in (work / "scene.tape").read_text(encoding="utf-8")
@@ -229,7 +235,7 @@ def test_build_checks_exit_codes(tmp_path: Path, expect: str, fails: bool) -> No
     options = WorkspaceOptions(mode="rw")
     if fails:
         with pytest.raises(CommandError, match="`cat missing.txt` exited with 1"):
-            build(spec, draft=True, workspace=options)
+            build(spec, options=BuildOptions(draft=True, workspace=options))
         assert (tmp_path / "exits.draft.mp4").is_file(), "the video is kept for inspection"
     else:
-        build(spec, draft=True, workspace=options)
+        build(spec, options=BuildOptions(draft=True, workspace=options))
