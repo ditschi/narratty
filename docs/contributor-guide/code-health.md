@@ -15,25 +15,19 @@ also scores the Go helper in `agent/` and the shell scripts.
 ## Usage
 
 ```bash
-nox -s code-health                          # aihealth scan: scores, worst files
+nox -s code-health                          # aihealth scan .: project score, worst files
 nox -s code-health -- delta                 # your uncommitted changes against HEAD
-nox -s code-health -- delta --staged        # what the pre-commit hooks check
+nox -s code-health -- delta --staged        # what the pre-commit hook checks
 nox -s code-health -- delta --format json   # the same for agents (also: markdown)
+nox -s code-health -- scan src/narratty/build.py -v   # one file, every finding
 ```
 
-Every command runs twice, once per config (see [Profile](#profile)): first for production
-code (`.` with `.aihealth.toml`, which leaves out `tests/`), then for the tests (`tests`
-with `tests/.aihealth.toml`). Both always run, and the session fails if either does. With
-`--format json` that prints two JSON documents. The session adds the paths itself, so pass
-options only, no paths.
-
 `delta` names every new or worsened smell with `path:line` and a fix hint, and exits with
-1 when health got worse. The session always passes `--config`: `aihealth scan <folder>`
-otherwise looks for the file in that folder and silently falls back to its defaults. For a
-single file or a report, run aihealth directly with the matching config, e.g.
-`uv run --locked --isolated --only-group code-health aihealth scan src/narratty/build.py
---config .aihealth.toml` or `... scan . --report --config .aihealth.toml` (writes
-`AI-HEALTH.md`, which git ignores).
+1 when health got worse. The session always passes `--config .aihealth.toml`: `aihealth
+scan <folder>` otherwise looks for the file in that folder and silently falls back to its
+defaults. `scan . --report` writes `AI-HEALTH.md`, which git ignores. Scan directories
+from the repository root: a directory scan matches the test override (see
+[Profile](#profile)) against paths relative to that directory.
 
 aihealth is pinned once, in the `code-health` dependency group of `pyproject.toml` (a git
 commit, locked in `uv.lock`), so every run comes from uv's cache. On first use it
@@ -41,24 +35,18 @@ downloads its tree-sitter grammars (about 30 MB) to `~/.cache/tree-sitter-langua
 
 ## Profile
 
-The profile "strict" lives in two files, which must be **kept in sync**:
-
-- [`.aihealth.toml`](https://github.com/ditschi/narratty/blob/main/.aihealth.toml) for
-  production code; it excludes `tests/`. aihealth matches excludes against every path
-  suffix, so any directory named `tests` drops out; today that is only the 5-line demo in
-  `examples/editor-layout/project/tests/`, which is scored by neither config.
-- [`tests/.aihealth.toml`](https://github.com/ditschi/narratty/blob/main/tests/.aihealth.toml)
-  for the tests: the same values, plus `[weights] primitive_obsession = 0`, because test
-  code is exempt from Primitive Obsession (owner decision Q18.1).
-
-aihealth applies one config to every path of a run; per-path overrides are requested
-upstream in [epatel/ai-health#4](https://github.com/epatel/ai-health/issues/4). Once they
-exist, the two files merge into one.
+[`.aihealth.toml`](https://github.com/ditschi/narratty/blob/main/.aihealth.toml) holds the
+profile "strict", the only place to change it. Test code is exempt from Primitive Obsession
+(owner decision Q18.1): an `[[overrides]]` table (aihealth ≥ 0.5,
+[epatel/ai-health#4](https://github.com/epatel/ai-health/issues/4)) sets its weight to 0
+for `tests/*`. Like `scan.exclude`, the pattern also matches path suffixes, so every
+directory named `tests` counts as test code (besides `tests/` only the demo in
+`examples/editor-layout/project/tests/`).
 
 | Key | Value | aihealth default |
 |---|---|---|
 | `thresholds.large_file` | 600 code lines | 1000 |
-| `thresholds.primitive_obsession` | 30 % of typed parameters (production code only) | 60 % |
+| `thresholds.primitive_obsession` | 30 % of typed parameters (weight 0 for `tests/*`) | 60 % |
 | `score.decay` | 8 | 15 |
 | `score.symbol_cap` | 4 | 4 |
 | `score.density_loc` | 100000 (large files get no relief from a low smell density) | 300 |
@@ -70,17 +58,19 @@ cyclomatic complexity above 9, functions above 70 code lines, nesting 4 deep, 2 
 
 ## Gate
 
-- **pre-commit**: `aihealth delta --staged`, once per config, fails when staged changes
-  make code health worse; new files may not have any smell. Another hook rejects
-  suppressions without a reason.
-- **Pull requests**: `aihealth delta` from the merge base to `HEAD`, once per config. In a pull request
+- **pre-commit**: `aihealth delta --staged` fails when staged changes make code health
+  worse; new files may not have any smell. aihealth lists unknown suppression names in its
+  output but does not fail on them and does not require a reason, so a pygrep hook rejects
+  suppressions without a reason after ` -- `.
+- **Pull requests**: `aihealth delta` from the merge base to `HEAD`. In a pull request
   `HEAD` is GitHub's test merge commit, and its merge base with the base branch is the base
   tip it was built on, so the delta covers exactly the pull request's changes. Then no
-  component (`src/narratty`, `tests`, `agent`, `docker`, `examples`) may score lower than
-  at the merge base: a short shell loop in the workflow scans each component there and
-  passes its score to aihealth's own `scan --fail-under` (`tests` with its own config).
-  That loop is the only logic of our own; aihealth compares files, not components. `aihealth scan` writes the report into the
-  job summary. The tree-sitter grammars are cached.
+  component (`src/narratty`, `tests`, `agent`, `docker`, `examples`) may score lower than at
+  the merge base. A short shell step scans both trees from their root (so the test override
+  applies) and takes each component's score as aihealth's LoC-weighted mean of its files
+  with `jq`.
+  That step is the only logic of our own; aihealth compares files, not components.
+  `aihealth scan` writes the report into the job summary. The tree-sitter grammars are cached.
 - The delta tolerance of 0 is the ratchet: nothing may get worse, so the score only rises.
   No gate fails on a score below 9.5 yet; `scan --fail-under 9.5` can join once the
   repository is there.
@@ -111,20 +101,19 @@ approaches are compared; it is kept in German like that outline.
 ### 1. Messumfang
 
 aihealth bewertet alle Dateien in seinen Sprachen: Python unter `src/`, `tests/`
-und `noxfile.py`, Go in `agent/`, Shell-Skripte in `docker/` und `examples/` (200 Dateien,
-22.979 Codezeilen). Ausgeschlossen (`[scan] exclude`): das generierte
+und `noxfile.py`, Go in `agent/`, Shell-Skripte in `docker/` und `examples/` (197 Dateien,
+22.901 Codezeilen). Ausgeschlossen (`[scan] exclude`): das generierte
 `src/narratty/_version.py`, die mkdocs-Ausgabe `site/`, `.nox/` und fremde Agent-Skills
 unter `.claude/skills/` (unveränderte Kopien laut `skills-lock.json`). Nicht bewertet werden
 YAML-Specs, Markdown, Dockerfiles und CI-Workflows; dafür hat aihealth keine Sprache, und
-dort entstehen die Defekte, um die es geht, kaum. Tests werden mit einer eigenen Config
-bewertet (`tests/.aihealth.toml`, ohne Primitive Obsession) und deshalb in der Haupt-Config
-ausgeschlossen.
+dort entstehen die Defekte, um die es geht, kaum. Tests zählen mit, aber ohne Primitive
+Obsession (`[[overrides]]` für `tests/*`).
 
 ### 2. Tools und Versionen
 
 | Sprache | Tool | Version |
 |---|---|---|
-| Python, Go, Shell | aihealth (tree-sitter 0.26, tree-sitter-language-pack 1.25) | v0.4.0, gepinnt auf Commit `033d1867` |
+| Python, Go, Shell | aihealth (tree-sitter 0.26, tree-sitter-language-pack 1.25) | v0.7.2, gepinnt auf Commit `1c233dd5` |
 | alle | uv (dependency group `code-health`, `uv.lock`), nox, pre-commit | wie im Repo |
 | Python | ruff (ohne `C90`), mypy strict, vulture, fawltydeps, pylint (nur zyklische Imports) | unverändert, ohne Strukturregeln |
 
@@ -148,37 +137,33 @@ Priorisierung.
 
 ### 4. Schwellen, Gewichte und Score-Formel
 
-Profil "strict" in `.aihealth.toml` und für Tests in `tests/.aihealth.toml` (synchron zu
-halten, siehe [Profile](#profile)), vom Owner bestätigt:
+Profil "strict" in `.aihealth.toml` (siehe [Profile](#profile)), vom Owner bestätigt:
 `large_file = 600`, `primitive_obsession = 0.3`, `decay = 8`, `symbol_cap = 4`,
 `density_loc = 100000`, `tolerance = 0.0`. Übrige Schwellen und die Gewichte sind die
-Defaults von aihealth v0.4.0 (`src/aihealth/config.py`); in der Test-Config ist zusätzlich
-`[weights] primitive_obsession = 0` (Owner-Entscheidung Q18.1). Zwei Configs, weil aihealth
-keine Überschreibung je Pfad kennt (angefragt in epatel/ai-health#4); danach wird
-zusammengeführt. Die Score-Formel ist die von
+Defaults von aihealth v0.7.2 (`src/aihealth/config.py`). Für `tests/*` setzt ein
+`[[overrides]]` das Gewicht von Primitive Obsession auf 0 (Owner-Entscheidung Q18.1;
+bis aihealth 0.5 lief das über eine zweite Config). Die Score-Formel ist die von
 aihealth: Abzüge der Smells, je Symbol gedeckelt (`symbol_cap`), über eine Abklingkurve
-(`decay`) auf 1–10 abgebildet; der Score je Config ist der mit Codezeilen gewichtete
-Mittelwert. Es gibt damit zwei Scores, Produktivcode und Tests.
+(`decay`) auf 1–10 abgebildet; der Repo-Score ist der mit Codezeilen gewichtete
+Mittelwert.
 
 ### 5. Bedienung
 
 `nox -s code-health` (Standard `scan`) und `nox -s code-health -- delta [--staged |
---base REV --head REV]`, jeweils einmal je Config (`.` mit `.aihealth.toml`, `tests` mit
-`tests/.aihealth.toml`) und mit `uv run --locked`. Ausgabe als Text,
+--base REV --head REV]`, jeweils mit `--config .aihealth.toml` und `uv run --locked`. Ausgabe als Text,
 `--format markdown` für Agents und Berichte oder `--format json` (Dateien mit `findings`:
 `smell`, `line`, `symbol`, `value`, `threshold`, `hint`, `penalty`). Der Modus für geänderte
 Dateien ist `delta`. Laufzeit: `aihealth --version` 0,3 s aus dem Cache, `delta` über den
-Branch wenige Sekunden, `scan .` 6–15 s, der Komponenten-Vergleich etwa 10 s (zehn `scan`-Läufe). aihealth
+Branch wenige Sekunden, `scan .` 6–15 s, der Komponenten-Vergleich etwa 15 s (zwei `scan`-Läufe). aihealth
 bietet zusätzlich einen MCP-Server und Claude-Code-Hooks; beides ist hier nicht
 eingerichtet.
 
 ### 6. Gate
 
-pre-commit: `code-health` und `code-health-tests` (je `delta --staged` mit der passenden
-Config) und `aihealth-disable-reason` (pygrep, Regex
+pre-commit: `code-health` (`delta --staged`) und `aihealth-disable-reason` (pygrep, Regex
 `aihealth:[ \t]*disable=(?![\w, \t]+-- .{10})`). PR-Workflow: `delta` von der Merge-Base
-zu `HEAD` je Config, Komponenten-Vergleich (Shell-Schleife: Score je Komponente an der Merge-Base, dann
-`aihealth scan <Komponente> --fail-under <Score>`), `scan` als
+zu `HEAD`, Komponenten-Vergleich (je ein `scan` beider Stände vom Root aus, Score je Komponente
+per `jq` als LoC-gewichteter Mittelwert, darf nicht sinken), `scan` als
 Bericht in der Job-Zusammenfassung (läuft auch, wenn das Delta scheitert) und Cache für
 die Grammatiken. Ratchet: Toleranz 0, also keine Verschlechterung; ein Mindest-Score von 9.5
 wird noch nicht erzwungen. Eine Baseline-Datei braucht aihealth dafür nicht.
@@ -198,8 +183,11 @@ Mit zwei Configs (PR #71, Testcode ohne Primitive Obsession): Produktivcode **5.
 (111 Dateien, 13.781 Codezeilen; 57 healthy, 49 warning, 5 alert), Tests **9.35**
 (85 Dateien, 9.119 Codezeilen; 77 healthy, 8 warning).
 
-Nachher (Refactoring-PR `refactor/code-health-10`, ein PR auf Wunsch des Owners): Produktivcode
-**10.00** (136 Dateien, 15.116 Codezeilen), Tests **10.00** (89 Dateien), kein Fund. Verhalten
+Mit aihealth v0.7.2 und einer Config mit `[[overrides]]` (gleiche Bewertung, ein Score):
+Repo-Score **7.29** (197 Dateien).
+
+Nachher (PR #73, ein Refactoring-PR auf Wunsch des Owners; aihealth v0.7.2, strict): Repo-Score
+**10.00** (226 Dateien, 24.489 Codezeilen, Produktivcode und Tests), kein Fund. Verhalten
 unverändert (CLI-Hilfe, Schema, Kompilate, Tapes, Cache-Keys, Docker-Aufrufe gegen `main`
 verglichen; 1105 Unit-Tests grün). Große Module sind aufgeteilt (`build.py` → `narratty.pipeline`,
 `spec/model.py` → `base`/`actions`/`visuals`/`entries`, `spec/markdown/scenes.py` → zehn Module).
@@ -239,9 +227,9 @@ Suppression-Kommentar fällt nicht auf (daher der pygrep-Hook). Unter strict sch
 frisch geschriebene kleine Hilfsmodule an Primitive Obsession (30 %); typer-Befehle und
 Test-Helfer haben naturgemäß viele `str`- und `int`-Parameter. Übertragbar: Pin auf einen
 Commit in einer uv dependency group, `--config` immer ausdrücklich, Delta gegen die
-Merge-Base, Komponenten-Vergleich über `scan --fail-under` statt eigenem Skript,
+Merge-Base, Komponenten-Vergleich per Root-Scan und `jq` statt eigenem Skript,
 pygrep-Hook für Begründungen. Grundsatz: keine eigene Logik, wo aihealth es selbst kann;
-übrig ist nur die Shell-Schleife für die Komponenten. Projektspezifisch: die
+übrig ist nur der Shell-Schritt für die Komponenten. Projektspezifisch: die
 Komponentenliste. Der eigene Prototyp-Checker (stdlib-AST, etwa 1.000 Zeilen) und ein
 kurzzeitiges Python-Skript für den Komponenten-Vergleich wurden wieder entfernt; beide
 bleiben in der Git-Historie von #70.

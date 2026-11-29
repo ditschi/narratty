@@ -9,8 +9,8 @@ resolution-markers = [
 
 [[package]]
 name = "aihealth"
-version = "0.4.0"
-source = { git = "https://github.com/epatel/ai-health?rev=033d1867fe514867d944d9387ee72db0188eed47#033d1867fe514867d944d9387ee72db0188eed47" }
+version = "0.7.2"
+source = { git = "https://github.com/epatel/ai-health?rev=1c233dd5bed0fd26c6ab0c8b8eecd34c23f247b7#1c233dd5bed0fd26c6ab0c8b8eecd34c23f247b7" }
 dependencies = [
     { name = "fastapi" },
     { name = "jinja2" },
@@ -1554,7 +1554,7 @@ requires-dist = [
 provides-extras = ["code-quality", "dev", "docs", "kokoro", "lint", "test", "type-check"]
 
 [package.metadata.requires-dev]
-code-health = [{ name = "aihealth", git = "https://github.com/epatel/ai-health?rev=033d1867fe514867d944d9387ee72db0188eed47" }]
+code-health = [{ name = "aihealth", git = "https://github.com/epatel/ai-health?rev=1c233dd5bed0fd26c6ab0c8b8eecd34c23f247b7" }]
 
 [[package]]
 name = "nodeenv"

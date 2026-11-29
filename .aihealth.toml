@@ -1,10 +1,8 @@
-# aihealth (github.com/epatel/ai-health) config for production code, profile "strict"
-# (confirmed by the owner). Target is 10 (no finding), 9.5 at least. Tests have their own
-# config, tests/.aihealth.toml: the same profile without Primitive Obsession (owner decision
-# Q18.1). KEEP BOTH FILES IN SYNC. They merge into one once aihealth supports per-path
-# overrides (epatel/ai-health#4). Every call passes `--config` explicitly, because aihealth
-# would otherwise look for the file in the scanned folder and silently fall back to its
-# defaults. All keys: src/aihealth/config.py of the pinned release.
+# aihealth (github.com/epatel/ai-health) config, profile "strict" (confirmed by the owner).
+# Target is 10 (no finding), 9.5 at least. Test code is exempt from Primitive Obsession
+# (owner decision Q18.1, see [[overrides]] below). Every call passes `--config`
+# explicitly, because aihealth would otherwise look for the file in the scanned folder and
+# silently fall back to its defaults. All keys: src/aihealth/config.py of the pinned release.
 
 [thresholds]
 large_file = 600              # code lines (default 1000)
@@ -24,8 +22,10 @@ exclude = [
     "site/*",                    # mkdocs build output
     ".nox/*",
     ".claude/skills/*",          # third-party agent skills (skills-lock.json), not our code
-    # Scored with tests/.aihealth.toml. aihealth also matches excludes against every path
-    # suffix, so this leaves out any directory named `tests`; besides tests/ that is only the
-    # 5-line demo examples/editor-layout/project/tests/ (example content, not scored).
-    "tests/*",
 ]
+
+# Test code: no Primitive Obsession (owner decision Q18.1). Matched like scan.exclude, so
+# also against every path suffix: any directory named `tests` counts as test code.
+[[overrides]]
+paths = ["tests/*"]
+weights = { primitive_obsession = 0 }
