@@ -1,7 +1,7 @@
 """``narratty env``: the spec's project environment on its own."""
 
-# aihealth: disable=excess_arguments, code_duplication -- typer: parameters are the CLI options, shared
-# by env shell and env up by design (only their parameter lists are flagged)
+# aihealth: disable=excess_arguments, code_duplication -- typer: parameters are the CLI options; the
+# only duplicated lines are the option declarations env shell and env up share (keep checking new code)
 
 from __future__ import annotations
 

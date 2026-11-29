@@ -371,12 +371,14 @@ def run_argv(plan: ImageRun, client: EngineClient, launch: Launch) -> list[str]:
     """``run`` command for an image environment.
 
     The container idles in an interactive ``shell`` (it only has to stay up); demo
-    shells are started next to it with ``exec``.
+    shells are started next to it with ``exec``. ``launch`` must carry the container name.
     """
+    if launch.name is None:
+        raise ValueError("run_argv needs the container's name in launch")
     environment, workspace, mounts = plan.environment, plan.workspace, plan.mounts
     workdir = environment.mount_point
     argv = [
-        client.engine, "run", "--detach", "--interactive", "--tty", "--init", "--name", str(launch.name),
+        client.engine, "run", "--detach", "--interactive", "--tty", "--init", "--name", launch.name,
         "--label", "narratty.environment=1",
         "--network", plan.network,
         "--cap-drop", "ALL",
