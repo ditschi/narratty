@@ -24,15 +24,7 @@ from narratty.render.narration import Placement, build_track
 from narratty.render.subtitles import Narrated, SubtitleFiles, cues_for, to_srt
 from narratty.spec import load_spec
 from narratty.spec.model import Run, ShowBrowser, ShowOverlay, ShowSlide, Spec
-from narratty.sync import (
-    Overrun,
-    RecordedScenes,
-    end_of_scenes,
-    linear_starts,
-    narration_starts,
-    overruns,
-    too_far,
-)
+from narratty.sync import Overrun, RecordedScenes, linear_starts, narration_starts, overruns, too_far
 from narratty.timeline import Timeline, build_timeline
 from narratty.tts.lexicon import load_lexicon
 from narratty.tts.registry import get_provider
@@ -109,13 +101,8 @@ def plan(
 
         return Plan(spec_path, spec, (), build_timeline(spec, estimated_audio_ms(spec), measured), draft=True)
     provider = get_provider(spec.tts.provider, data_dir())
-    lexicon = load_lexicon(spec_path, spec.tts)
-    clips = synthesize_spec(
-        spec,
-        provider,
-        AudioCache(cache_dir()),
-        SynthesisOptions(download=not offline, lexicon=lexicon, log=log),
-    )
+    options = SynthesisOptions(download=not offline, lexicon=load_lexicon(spec_path, spec.tts), log=log)
+    clips = synthesize_spec(spec, provider, AudioCache(cache_dir()), options)
     timeline = build_timeline(spec, {clip.scene_id: clip.duration_ms for clip in clips}, measured)
     return Plan(spec_path, spec, tuple(clips), timeline)
 
@@ -977,7 +964,7 @@ def _overruns(
     say: Log,
 ) -> tuple[Overrun, ...]:
     """Scenes whose narration runs past their end in the video; each is logged."""
-    recorded = RecordedScenes(layout.scene_starts_ms, end_of_scenes(layout.cues_ms, video_ms))
+    recorded = RecordedScenes.from_markers(layout.scene_starts_ms, layout.cues_ms, video_ms)
     found = overruns(planned.timeline, recorded, placed, wanted)
     for item in found:
         say(f"warning: narration runs past the end of scene {item.describe()}")

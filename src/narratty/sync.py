@@ -111,6 +111,13 @@ class RecordedScenes:
     starts: Mapping[str, int]
     end_ms: int
 
+    @classmethod
+    def from_markers(
+        cls, scene_starts: Mapping[str, int], cues: Mapping[str, int], video_ms: int
+    ) -> RecordedScenes:
+        """The recorded scenes; the last ends at the end cue, else with the video."""
+        return cls(scene_starts, end_of_scenes(cues, video_ms))
+
 
 def overruns(
     timeline: Timeline, recorded: RecordedScenes, placed: Mapping[str, int], wanted: Mapping[str, int]
