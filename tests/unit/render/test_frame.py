@@ -58,7 +58,7 @@ def test_frame_text_sits_where_a_slide_title_starts(tmp_path: Path) -> None:
     spec = _spec()
     (image,) = images(spec, schedule(spec, _times(spec)), tmp_path)
     assert (image.x, image.y) == ("48", "(52-h)/2"), "51 of 1280 px at 1200 px wide; centred in the band"
-    (data,) = page_overlays(schedule(spec, _times(spec)), spec.terminal, frame_px(spec))
+    (data,) = page_overlays(schedule(spec, _times(spec)), spec)
     assert (data["position"], data["band"], data["margin"]) == ("frame", 4.333, 3.984)
 
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 import functools
 import shutil
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -32,7 +32,7 @@ from narratty.render.script import (
     Type,
     overlay_cue,
 )
-from narratty.spec.model import Overlay, OverlayStyle, Scene, ShowOverlay, Spec, Terminal
+from narratty.spec.model import Overlay, OverlayPosition, OverlayStyle, Scene, ShowOverlay, Spec, Terminal
 
 BUILTIN_STYLES: dict[str, OverlayStyle] = {
     "default": OverlayStyle(
@@ -78,7 +78,7 @@ def frame_px(spec: Spec) -> int:
 class Look:
     """An overlay's resolved style."""
 
-    position: str
+    position: OverlayPosition
     scale: float
     color: str
     background: str
@@ -93,22 +93,9 @@ def resolve(spec: Spec, overlay: Overlay) -> Look:
 
     With ``slides.frame``, heading overlays take the ``frame`` style instead of theirs.
     """
-    style = "frame" if spec.slides.frame and overlay.style in HEADING_STYLES else overlay.style
-    layers = [
-        BUILTIN_STYLES["default"],
-        spec.overlay_styles.get("default"),
-        BUILTIN_STYLES.get(style) if style != "default" else None,
-        spec.overlay_styles.get(style) if style != "default" else None,
-        overlay,
-    ]
     values: dict[str, Any] = {}
-    for layer in layers:
-        if layer is not None:
-            values |= {
-                key: value
-                for key, value in layer.model_dump(include=set(OverlayStyle.model_fields)).items()
-                if value is not None
-            }
+    for layer in _layers(spec, overlay):
+        values |= _set_keys(layer)
     size = values["size"]
     return Look(
         position=values["position"],
@@ -120,6 +107,27 @@ def resolve(spec: Spec, overlay: Overlay) -> Look:
         keep=values["keep"],
         duration_ms=values.get("duration_ms"),
     )
+
+
+def _layers(spec: Spec, overlay: Overlay) -> list[OverlayStyle | None]:
+    """The styles ``overlay`` layers, from the bottom; ``None`` where one is not set."""
+    style = "frame" if spec.slides.frame and overlay.style in HEADING_STYLES else overlay.style
+    named = style != "default"
+    return [
+        BUILTIN_STYLES["default"],
+        spec.overlay_styles.get("default"),
+        BUILTIN_STYLES.get(style) if named else None,
+        spec.overlay_styles.get(style) if named else None,
+        overlay,
+    ]
+
+
+def _set_keys(layer: OverlayStyle | None) -> dict[str, Any]:
+    """The style keys ``layer`` sets."""
+    if layer is None:
+        return {}
+    keys = layer.model_dump(include=set(OverlayStyle.model_fields))
+    return {key: value for key, value in keys.items() if value is not None}
 
 
 @dataclass(frozen=True)
@@ -142,49 +150,81 @@ def planned_times(steps: Sequence[Step]) -> dict[str, int]:
     now, hidden = 0, False
     for step in steps:
         match step:
-            case Type(text, speed) if not hidden:
-                now += len(text) * speed
-            case Press(_, speed, count) if not hidden:
-                now += speed * (count or 1)
-            case Sleep(ms) if not hidden:
-                now += ms
-            case Hide():
-                hidden = True
-            case Show():
-                hidden = False
+            case Hide() | Show():
+                hidden = isinstance(step, Hide)
             case Mark(scene_id, scene_hidden) if scene_id is not None and not scene_hidden:
                 times[scene_id] = now
             case Cue(label) if not hidden:
                 times[label] = now
+            case _ if not hidden:
+                now += _step_ms(step)
     return times
+
+
+def _step_ms(step: Step) -> int:
+    """How long a visible step takes: typing and key presses per key, sleeps their length."""
+    match step:
+        case Type(text, speed):
+            return len(text) * speed
+        case Press(_, speed, count):
+            return speed * (count or 1)
+        case Sleep(ms):
+            return ms
+    return 0
 
 
 def schedule(spec: Spec, times: Mapping[str, int]) -> list[Shown]:
     """Every overlay of ``spec`` with its start and end, given scene and cue ``times``."""
-    end = times[END_CUE]
-    visible = [scene for scene in spec.scenes if not scene.hidden]
     shown: list[Shown] = []
-    for number, scene in enumerate(visible):
-        scene_end = times[visible[number + 1].id] if number + 1 < len(visible) else end
-        for index, action in enumerate(scene.actions):
-            if not isinstance(action, ShowOverlay):
-                continue
-            look = resolve(spec, action.overlay)
-            start = times[overlay_cue(scene.id, index)]
-            stop = end if look.keep else scene_end
-            if look.duration_ms is not None and not _title_card(spec, scene, action.overlay):
-                stop = min(stop, start + look.duration_ms)
-            if (previous := _continued(shown, action.overlay.text, look, start)) is not None:
-                shown[previous] = Shown(action.overlay.text, look, shown[previous].start_ms, stop)
-                continue
-            shown.append(Shown(action.overlay.text, look, start, stop))
-    # A later overlay at the same position replaces an earlier one.
+    for item in _Planned(spec, times):
+        _add(shown, item)
+    return [item for item in _replaced(shown) if item.end_ms > item.start_ms]
+
+
+@dataclass(frozen=True)
+class _Planned:
+    """The overlays of ``spec`` placed by scene and cue ``times``, each on its own."""
+
+    spec: Spec
+    times: Mapping[str, int]
+
+    def __iter__(self) -> Iterator[Shown]:
+        end = self.times[END_CUE]
+        for scene, scene_end in self._visible_scenes(end):
+            for index, action in enumerate(scene.actions):
+                if not isinstance(action, ShowOverlay):
+                    continue
+                look = resolve(self.spec, action.overlay)
+                start = self.times[overlay_cue(scene.id, index)]
+                stop = end if look.keep else scene_end
+                if look.duration_ms is not None and not _title_card(self.spec, scene, action.overlay):
+                    stop = min(stop, start + look.duration_ms)
+                yield Shown(action.overlay.text, look, start, stop)
+
+    def _visible_scenes(self, end: int) -> Iterator[tuple[Scene, int]]:
+        """Each visible scene and when it ends: the next one starts, or the video ``end``s."""
+        visible = [scene for scene in self.spec.scenes if not scene.hidden]
+        for number, scene in enumerate(visible):
+            yield scene, self.times[visible[number + 1].id] if number + 1 < len(visible) else end
+
+
+def _add(shown: list[Shown], item: Shown) -> None:
+    """Append ``item``, or extend the same overlay still showing when it starts (repeated per scene)."""
+    previous = _continued(shown, item)
+    if previous is None:
+        shown.append(item)
+    else:
+        shown[previous] = Shown(item.text, item.look, shown[previous].start_ms, item.end_ms)
+
+
+def _replaced(shown: list[Shown]) -> list[Shown]:
+    """``shown``, each ending where a later overlay at the same position starts."""
     for number, item in enumerate(shown):
         for later in shown[number + 1 :]:
             if later.look.position == item.look.position and later.start_ms < item.end_ms:
                 shown[number] = item = Shown(item.text, item.look, item.start_ms, later.start_ms)
                 break
-    return [item for item in shown if item.end_ms > item.start_ms]
+    return shown
 
 
 def _title_card(spec: Spec, scene: Scene, overlay: Overlay) -> bool:
@@ -201,12 +241,13 @@ def _title_card(spec: Spec, scene: Scene, overlay: Overlay) -> bool:
     )
 
 
-def _continued(shown: list[Shown], text: str, look: Look, start: int) -> int | None:
-    """The index of the same overlay still showing when this one starts (repeated per scene)."""
+def _continued(shown: list[Shown], item: Shown) -> int | None:
+    """The index of the same overlay as ``item`` still showing when it starts."""
     for index in range(len(shown) - 1, -1, -1):
-        item = shown[index]
-        if item.look.position == look.position:
-            return index if (item.text, item.look) == (text, look) and item.end_ms >= start else None
+        old = shown[index]
+        if old.look.position == item.look.position:
+            same = (old.text, old.look) == (item.text, item.look)
+            return index if same and old.end_ms >= item.start_ms else None
     return None
 
 
@@ -239,12 +280,12 @@ class OverlayImage:
     fade_out: bool = True
 
 
-def margin_px(font_size: int) -> int:
-    """Distance of an overlay from the picture's edge."""
-    return font_size
+def margin_px(terminal: Terminal) -> int:
+    """Distance of an overlay from the picture's edge: a line's height (the font size)."""
+    return terminal.font_size
 
 
-def placement(position: str, margin: int) -> tuple[str, str]:
+def placement(position: OverlayPosition, margin: int) -> tuple[str, str]:
     """ffmpeg ``overlay`` expressions for ``position`` (W/H: picture, w/h: overlay)."""
     vertical = horizontal = "center"
     for part in position.split("-"):
@@ -335,7 +376,7 @@ def images(spec: Spec, shown: Sequence[Shown], directory: Path) -> list[OverlayI
             png = draw(
                 item.text, item.look, round(font_size * item.look.scale), directory / f"overlay-{number}.png"
             )
-            x, y = placement(item.look.position, margin_px(font_size))
+            x, y = placement(item.look.position, margin_px(spec.terminal))
         result.append(OverlayImage(png, x, y, item.start_ms, item.end_ms))
     return result
 
@@ -370,13 +411,15 @@ def filter_graph(overlays: Sequence[OverlayImage], first_input: int, source: str
 # ── cast: HTML boxes ──────────────────────────────────────────────────────────
 
 
-def page_overlays(shown: Sequence[Shown], terminal: Terminal, band: int = 0) -> list[dict[str, Any]]:
-    """The overlays as data for the cast page (times in seconds).
+def page_overlays(shown: Sequence[Shown], spec: Spec) -> list[dict[str, Any]]:
+    """The overlays of ``spec`` as data for its cast page (times in seconds).
 
     ``size`` and ``margin`` are in percent of the player's width, matching the mp4; a
     ``frame`` overlay also gets its ``band`` (the frame's height).
     """
     from narratty.render.cast import CELL_WIDTH, terminal_size
+
+    terminal, band = spec.terminal, frame_px(spec)
 
     cols, _ = terminal_size(terminal)
     font = 100 / (cols * CELL_WIDTH)  # terminal.font_size in percent of the width

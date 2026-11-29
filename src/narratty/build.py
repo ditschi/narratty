@@ -1100,7 +1100,7 @@ def build_cast(
 
         times = recording.scene_starts_ms | recording.cues_ms
         shown = schedule(spec, times) if has_overlays(spec) else []
-        overlays = page_overlays(shown, spec.terminal, frame_px(spec))
+        overlays = page_overlays(shown, spec)
         views: list[dict[str, Any]] = []
         if has_browsers(spec):
             from narratty.render import browser

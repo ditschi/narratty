@@ -184,7 +184,7 @@ def test_filter_graph_fades_each_overlay() -> None:
 def test_page_overlays(tmp_path: Path) -> None:
     spec = _spec()
     times = planned_times(build_script(spec, build_timeline(spec, {"one": 1000, "two": 1000})))
-    data = page_overlays(schedule(spec, times), spec.terminal)
+    data = page_overlays(schedule(spec, times), spec)
     chapter = data[0]
     assert (chapter["text"], chapter["start"], chapter["position"], chapter["bold"]) == (
         "1 · Setup",
