@@ -12,7 +12,7 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from narratty.errors import UsageError
 from narratty.runtime import Runtime
@@ -45,6 +45,18 @@ class EngineAccess:
         return {"DOCKER_HOST": f"unix://{SOCKET_IN_CONTAINER}"}
 
 
+@dataclass(frozen=True)
+class HostView:
+    """What narratty reads from the host: environment variables, platform and command output."""
+
+    environ: Mapping[str, str] = field(default_factory=lambda: os.environ)
+    platform: str = sys.platform
+    run: Run = _run
+
+
+THIS_HOST = HostView()
+
+
 def _unix_path(url: str, variable: str) -> str:
     if not url.startswith("unix://"):
         raise UsageError(
@@ -54,20 +66,20 @@ def _unix_path(url: str, variable: str) -> str:
     return url.removeprefix("unix://")
 
 
-def engine_socket(engine: Runtime, *, environ: Mapping[str, str] | None = None, run: Run = _run) -> str:
+def engine_socket(engine: Runtime, host: HostView = THIS_HOST) -> str:
     """Path of the engine's API socket, as the engine sees it (for ``--volume``).
 
     Docker: ``DOCKER_HOST`` or ``/var/run/docker.sock`` (Docker Desktop maps that path
     into its VM). Podman: ``CONTAINER_HOST`` or what ``podman info`` reports.
     """
-    environ = os.environ if environ is None else environ
+    environ = host.environ
     if engine is Runtime.DOCKER:
-        host = environ.get("DOCKER_HOST")
-        return _unix_path(host, "DOCKER_HOST") if host else DOCKER_DEFAULT_SOCKET
-    host = environ.get("CONTAINER_HOST")
-    if host:
-        return _unix_path(host, "CONTAINER_HOST")
-    result = run(["podman", "info", "--format", "{{.Host.RemoteSocket.Path}}"])
+        url = environ.get("DOCKER_HOST")
+        return _unix_path(url, "DOCKER_HOST") if url else DOCKER_DEFAULT_SOCKET
+    url = environ.get("CONTAINER_HOST")
+    if url:
+        return _unix_path(url, "CONTAINER_HOST")
+    result = host.run(["podman", "info", "--format", "{{.Host.RemoteSocket.Path}}"])
     path = result.stdout.strip()
     if result.returncode != 0 or not path:
         raise UsageError(
@@ -77,23 +89,17 @@ def engine_socket(engine: Runtime, *, environ: Mapping[str, str] | None = None, 
     return path.removeprefix("unix://")
 
 
-def engine_access(
-    engine: Runtime,
-    *,
-    environ: Mapping[str, str] | None = None,
-    run: Run = _run,
-    platform: str = sys.platform,
-) -> EngineAccess:
+def engine_access(engine: Runtime, host: HostView = THIS_HOST) -> EngineAccess:
     """What the container needs to use the host's engine.
 
     The container runs as your user. For rootful Docker on Linux it joins the
     socket's group (usually ``docker``); Docker Desktop's socket belongs to root's
     group. Rootless engines (Podman with ``keep-id``) need no extra group.
     """
-    socket = engine_socket(engine, environ=environ, run=run)
+    socket = engine_socket(engine, host)
     if engine is not Runtime.DOCKER:
         return EngineAccess(socket)
-    if platform != "linux":
+    if host.platform != "linux":
         return EngineAccess(socket, ("0",))
     try:
         gid = os.stat(socket).st_gid

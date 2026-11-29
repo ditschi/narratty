@@ -7,7 +7,7 @@ import threading
 
 import pytest
 
-from narratty.forward import parse_rule, serve
+from narratty.forward import Rule, parse_rule, serve
 
 
 def test_parse_rule() -> None:
@@ -38,7 +38,7 @@ def test_forwards_both_directions() -> None:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         listen_port = probe.getsockname()[1]
-    forwarder = serve(listen_port, "127.0.0.1", upstream_port, bind="127.0.0.1")
+    forwarder = serve(Rule(listen_port, "127.0.0.1", upstream_port), bind="127.0.0.1")
     try:
         with socket.create_connection(("127.0.0.1", listen_port), timeout=5) as client:
             client.sendall(b"hello")
