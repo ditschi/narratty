@@ -240,23 +240,23 @@ def _then_sleep(steps: list[Step], ms: int) -> list[Step]:
     return [*steps, Sleep(ms)] if ms else steps
 
 
-def _key_steps(action: Enter | Key | CtrlSequence, speed: int) -> list[Step]:
+def _key_steps(action: Enter | Key | CtrlSequence, pace: Pacing) -> list[Step]:
     if isinstance(action, Enter):
-        return [Press("Enter", speed)]
+        return [Press("Enter", pace.speed)]
     if isinstance(action, Key):
         name, _, count = action.key.partition(" ")
-        return [Press(name, speed, int(count) if count else None)]
+        return [Press(name, pace.speed, int(count) if count else None)]
     return [Ctrl(action.ctrl_sequence.removeprefix("C-").upper())]
 
 
-def _typed_lines(text: str, speed: int) -> list[Step]:
+def _typed_lines(text: str, pace: Pacing) -> list[Step]:
     """Type ``text``; a line break is an Enter (VHS strings cannot hold one)."""
     steps: list[Step] = []
     for number, line in enumerate(text.split("\n")):
         if number:
-            steps.append(Press("Enter", speed))
+            steps.append(Press("Enter", pace.speed))
         if line:
-            steps.append(Type(line, speed))
+            steps.append(Type(line, pace.speed))
     return steps
 
 
@@ -267,22 +267,31 @@ def action_steps(action: Action, pace: Pacing, context: Context | None = None) -
         return diff_steps(action, context)
     if isinstance(action, Focus | Reveal):
         return editor_steps(action, context)
-    speed = pace.speed
-    if isinstance(action, Run) and action.masked:
-        return _then_sleep(masked_run_steps(action, speed, context), pace.run_hold_ms)
-    if isinstance(action, Run):
-        return _then_sleep([*_typed_lines(action.run, speed), Press("Enter", speed)], pace.run_hold_ms)
-    if isinstance(action, TypeCommand):
-        return _typed_lines(action.type_command, speed)
+    if isinstance(action, Run | TypeCommand):
+        return _command_steps(action, pace, context)
     if isinstance(action, Enter | Key | CtrlSequence):
-        return _then_sleep(_key_steps(action, speed), pace.pause_ms)
+        return _then_sleep(_key_steps(action, pace), pace.pause_ms)
     if isinstance(action, Wait):
-        if action.wait.screen is None:
-            return [WaitScreen(prompt_pattern(context.prompt), action.wait.timeout_ms, line=True)]
-        return [WaitScreen(action.wait.screen, action.wait.timeout_ms)]
+        return [_wait_step(action, context)]
     if isinstance(action, Hold) and action.hold != "auto":
         return [Sleep(action.hold)]
     return []
+
+
+def _command_steps(action: Run | TypeCommand, pace: Pacing, context: Context) -> list[Step]:
+    """Type a command; a ``run`` also submits it (or, masked, another one) and pauses."""
+    if isinstance(action, TypeCommand):
+        return _typed_lines(action.type_command, pace)
+    if action.masked:
+        return _then_sleep(masked_run_steps(action, pace, context), pace.run_hold_ms)
+    return _then_sleep([*_typed_lines(action.run, pace), Press("Enter", pace.speed)], pace.run_hold_ms)
+
+
+def _wait_step(action: Wait, context: Context) -> WaitScreen:
+    """Wait for the action's screen pattern, or for the prompt at the cursor's line."""
+    if action.wait.screen is None:
+        return WaitScreen(prompt_pattern(context.prompt), action.wait.timeout_ms, line=True)
+    return WaitScreen(action.wait.screen, action.wait.timeout_ms)
 
 
 CONTINUATION = "> "
@@ -290,7 +299,7 @@ CONTINUATION = "> "
 MORE_LINES = "... (%d more lines)"
 
 
-def masked_run_steps(action: Run, speed: int, context: Context) -> list[Step]:
+def masked_run_steps(action: Run, pace: Pacing, context: Context) -> list[Step]:
     """Type ``show`` (or ``run``), then, unrecorded, run ``run`` in its place.
 
     The typed line is replaced by ``run`` behind the scenes; that line starts with a
@@ -313,7 +322,7 @@ def masked_run_steps(action: Run, speed: int, context: Context) -> list[Step]:
         typed[-1] += "^C"
     line = redraw_line(shown, command, context.prompt, typed)
     return [
-        *_typed_lines(shown, speed),
+        *_typed_lines(shown, pace),
         Hide(),
         Ctrl("C" if multiline else "U"),
         Type(line, 1),
@@ -427,35 +436,56 @@ def scene_steps(
     )
     if timing.timelapse:
         return _timelapse_steps(scene, timing, pace, context)
-    fill_at_hold = scene.narration_start == "with_actions"
-    steps: list[Step] = [Mark(scene.id, scene.hidden, fast=scene.fast)]
-    if scene.hidden:
-        steps.append(Hide())
-    filled = popup = False
+    steps = _SceneSteps(scene, timing, pace, context)
     for index, action in enumerate(scene.actions):
+        steps.add(index, action)
+    return steps.finish()
+
+
+class _SceneSteps:
+    """The steps of a scene that is not a timelapse, collected action by action."""
+
+    def __init__(self, scene: Scene, timing: SceneTiming, pace: Pacing, context: Context) -> None:
+        self._scene, self._timing, self._pace, self._context = scene, timing, pace, context
+        self._steps: list[Step] = [Mark(scene.id, scene.hidden, fast=scene.fast)]
+        if scene.hidden:
+            self._steps.append(Hide())
+        self._filled = self._popup = False
+
+    def add(self, index: int, action: Action) -> None:
+        """The steps of ``action``, at ``actions[index]``."""
         if isinstance(action, ShowOverlay | ShowBrowser | ShowSlide):
-            steps.append(Cue(overlay_cue(scene.id, index)))
-            continue
-        if isinstance(action, Hold) and action.hold == "auto" and fill_at_hold:
-            if timing.fill_ms:
-                steps.append(Sleep(timing.fill_ms))
-            filled = True
-            continue
-        if popup and _sends_keys(action):
+            self._steps.append(Cue(overlay_cue(self._scene.id, index)))
+            return
+        if self._fills_at(action):
+            if self._timing.fill_ms:
+                self._steps.append(Sleep(self._timing.fill_ms))
+            self._filled = True
+            return
+        if self._popup and _sends_keys(action):
+            self._steps += close_popup()
+            self._popup = False
+        self._steps += action_steps(action, _paced(self._pace, self._timing, index), self._context)
+        self._popup = self._popup or (self._context.editor and isinstance(action, Diff))
+
+    def _fills_at(self, action: Action) -> bool:
+        """Whether the fill pause goes at ``action``: a ``hold: auto`` while the narration plays."""
+        auto_hold = isinstance(action, Hold) and action.hold == "auto"
+        return auto_hold and self._scene.narration_start == "with_actions"
+
+    def finish(self) -> list[Step]:
+        """All steps: those of the actions, then the fill unless placed, a popup closed."""
+        steps = self._steps + _closing_fill(self._scene, self._timing, filled=self._filled)
+        if self._popup:
             steps += close_popup()
-            popup = False
-        steps += action_steps(action, _paced(pace, timing, index), context)
-        popup = popup or (context.editor and isinstance(action, Diff))
-    steps += _closing_fill(scene, timing, filled=filled)
-    if popup:
-        steps += close_popup()
-    return _end_hidden(steps, context) if scene.hidden else steps
+        return _end_hidden(steps, self._context) if self._scene.hidden else steps
 
 
 def _closing_fill(scene: Scene, timing: SceneTiming, *, filled: bool) -> list[Step]:
     """The fill after the actions; ``after_actions`` marks where its narration starts."""
     steps: list[Step] = []
-    if scene.narration_start == "after_actions" and not scene.hidden and timing.audio_ms:
+    talks_after = scene.narration_start == "after_actions" and not scene.hidden
+    if talks_after and timing.audio_ms:
         steps.append(Cue(narration_cue(scene.id)))  # where the actions really ended
     if not filled and timing.fill_ms:
         steps.append(Sleep(timing.fill_ms))
@@ -500,27 +530,43 @@ def setup_steps(
     placement = placement or HelperPlacement()
     steps: list[Step] = [Hide()]
     if spec.uses_diff:
-        steps += [Type(diff.start_command(placement.diff_base, placement.where), 1), Press("Enter", 1)]
-        steps += _wait_or_fail(diff.READY, BASELINE_TIMEOUT_MS)
+        steps += _baseline_steps(placement)
     # The pause is hidden, so it costs no time; it lets `clear` finish.
     in_editor = term.layout == "editor"
     setup = prompt_setup(placement.shell(spec), term.prompt, None if in_editor else exit_log)
     steps += [Type(setup, 1), Press("Enter", 1), Sleep(500)]
     if in_editor:
-        start = editor.start_command(
-            term.shell,
-            prompt_setup(term.shell, term.prompt, exit_log),
-            terminal=placement.terminal,
-            where=placement.where,
-        )
-        steps += [Type(start, 1), Press("Enter", 1), *_wait_or_fail(TERMINAL_TITLE, LAYOUT_TIMEOUT_MS)]
-        steps.append(Sleep(1500))
+        steps += _layout_steps(spec, placement, exit_log)
     return [*steps, Show()]
 
 
-def _wait_or_fail(pattern: str, timeout_ms: int) -> list[Step]:
-    """Wait for ``pattern``; a helper's ``narratty error:`` fails the build at once."""
-    return [WaitScreen(pattern, timeout_ms, fail=sh.ERROR)]
+def _baseline_steps(placement: HelperPlacement) -> list[Step]:
+    """Record the diff baseline; a helper's ``narratty error:`` fails the build at once."""
+    return [
+        Type(diff.start_command(placement.diff_base, placement.where), 1),
+        Press("Enter", 1),
+        WaitScreen(diff.READY, BASELINE_TIMEOUT_MS, fail=sh.ERROR),
+    ]
+
+
+def _layout_steps(spec: Spec, placement: HelperPlacement, exit_log: Path | None) -> list[Step]:
+    """Build the editor layout; with ``exit_log``, its terminal pane's shell logs exit codes there.
+
+    A helper's ``narratty error:`` fails the build at once.
+    """
+    term = spec.terminal
+    start = editor.start_command(
+        term.shell,
+        prompt_setup(term.shell, term.prompt, exit_log),
+        terminal=placement.terminal,
+        where=placement.where,
+    )
+    return [
+        Type(start, 1),
+        Press("Enter", 1),
+        WaitScreen(TERMINAL_TITLE, LAYOUT_TIMEOUT_MS, fail=sh.ERROR),
+        Sleep(1500),
+    ]
 
 
 def teardown_steps(spec: Spec) -> list[Step]:
