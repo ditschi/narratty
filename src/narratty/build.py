@@ -56,11 +56,11 @@ from narratty.render import media
 from narratty.render.narration import Placement, build_track
 from narratty.render.subtitles import Narrated, SubtitleFiles, cues_for, to_srt
 from narratty.spec import load_spec
-from narratty.sync import Overrun, end_of_scenes, linear_starts, narration_starts, overruns, too_far
+from narratty.sync import Overrun, RecordedScenes, linear_starts, narration_starts, overruns, too_far
 from narratty.timeline import build_timeline
 from narratty.tts.lexicon import load_lexicon
 from narratty.tts.registry import get_provider
-from narratty.tts.synth import synthesize_spec
+from narratty.tts.synth import SynthesisOptions, synthesize_spec
 from narratty.workspace import export_artifacts
 
 if TYPE_CHECKING:
@@ -143,10 +143,8 @@ def plan(
 
         return Plan(spec_path, spec, (), build_timeline(spec, estimated_audio_ms(spec), measured), draft=True)
     provider = get_provider(spec.tts.provider, data_dir())
-    lexicon = load_lexicon(spec_path, spec.tts)
-    clips = synthesize_spec(
-        spec, provider, AudioCache(cache_dir()), download=not offline, lexicon=lexicon, log=log
-    )
+    options = SynthesisOptions(download=not offline, lexicon=load_lexicon(spec_path, spec.tts), log=log)
+    clips = synthesize_spec(spec, provider, AudioCache(cache_dir()), options)
     timeline = build_timeline(spec, {clip.scene_id: clip.duration_ms for clip in clips}, measured)
     return Plan(spec_path, spec, tuple(clips), timeline)
 
@@ -296,8 +294,8 @@ def _mix(job: Job, silent: _Silent) -> _Mix:
     placed = {p.scene_id: p.start_ms for p in used}
     late = None
     if layout is not None:
-        end = end_of_scenes(layout.cues_ms, silent.duration_ms)
-        late = _logged(overruns(planned.timeline, layout.scene_starts_ms, end, placed, wanted), job.say)
+        recorded = RecordedScenes.from_markers(layout.scene_starts_ms, layout.cues_ms, silent.duration_ms)
+        late = _logged(overruns(planned.timeline, recorded, placed, wanted), job.say)
     return _Mix(track, expected_ms, used, wanted | placed, late)
 
 

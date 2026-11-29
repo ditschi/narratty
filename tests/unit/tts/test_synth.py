@@ -15,7 +15,7 @@ from narratty.errors import MissingDependencyError
 from narratty.spec.loader import parse_spec
 from narratty.tts.base import VoiceInfo
 from narratty.tts.lexicon import Entry, Lexicon
-from narratty.tts.synth import synthesize_spec
+from narratty.tts.synth import SynthesisOptions, synthesize_spec
 from tests.helpers import write_tone
 
 SPEC = """\
@@ -81,7 +81,10 @@ def test_second_run_is_served_from_cache(tmp_path: Path) -> None:
     provider = ToneProvider()
     seen: list[str] = []
     clips = synthesize_spec(
-        parse_spec(SPEC, Path("t.narratty.yaml")), provider, cache, on_clip=lambda c: seen.append(c.scene_id)
+        parse_spec(SPEC, Path("t.narratty.yaml")),
+        provider,
+        cache,
+        SynthesisOptions(on_clip=lambda c: seen.append(c.scene_id)),
     )
     assert all(c.cached for c in clips)
     assert provider.spoken == []
@@ -101,7 +104,10 @@ def test_changed_narration_only_resynthesizes_that_scene(tmp_path: Path) -> None
 def test_missing_voice_is_downloaded(tmp_path: Path) -> None:
     provider = ToneProvider(installed=False)
     synthesize_spec(
-        parse_spec(SPEC, Path("t.narratty.yaml")), provider, AudioCache(tmp_path), show_progress=False
+        parse_spec(SPEC, Path("t.narratty.yaml")),
+        provider,
+        AudioCache(tmp_path),
+        SynthesisOptions(show_progress=False),
     )
     assert provider.installs == ["af_heart"]
 
@@ -110,7 +116,10 @@ def test_offline_fails_before_synthesizing(tmp_path: Path) -> None:
     provider = ToneProvider(installed=False)
     with pytest.raises(MissingDependencyError, match="not installed") as raised:
         synthesize_spec(
-            parse_spec(SPEC, Path("t.narratty.yaml")), provider, AudioCache(tmp_path), download=False
+            parse_spec(SPEC, Path("t.narratty.yaml")),
+            provider,
+            AudioCache(tmp_path),
+            SynthesisOptions(download=False),
         )
     assert "voices pull af_heart" in (raised.value.hint or "")
     assert provider.spoken == []
@@ -127,12 +136,15 @@ def test_lexicon_changes_only_what_is_spoken(tmp_path: Path) -> None:
     spec = parse_spec(SPEC.replace("Hello   there.", "Edit .bazelrc there."), Path("t.narratty.yaml"))
     provider = ToneProvider()
     lexicon = Lexicon([Entry(".bazelrc", "dot bay zel R C", "spec")])
-    synthesize_spec(spec, provider, AudioCache(tmp_path), lexicon=lexicon)
+    synthesize_spec(spec, provider, AudioCache(tmp_path), SynthesisOptions(lexicon=lexicon))
     assert provider.spoken[0] == "Edit dot bay zel R C there."
     assert spec.scenes[1].narration == "Edit .bazelrc there."
     again = ToneProvider()
     clips = synthesize_spec(
-        spec, again, AudioCache(tmp_path), lexicon=Lexicon([Entry(".bazelrc", "dot bazel", "spec")])
+        spec,
+        again,
+        AudioCache(tmp_path),
+        SynthesisOptions(lexicon=Lexicon([Entry(".bazelrc", "dot bazel", "spec")])),
     )
     assert [c.cached for c in clips] == [False, True], "a changed respelling re-synthesizes that clip"
 
@@ -166,8 +178,7 @@ def test_missing_clips_are_synthesized_concurrently_in_scene_order(tmp_path: Pat
         parse_spec(SPEC, Path("t.narratty.yaml")),
         provider,
         AudioCache(tmp_path),
-        on_clip=lambda c: seen.append(c.scene_id),
-        log=logged.append,
+        SynthesisOptions(on_clip=lambda c: seen.append(c.scene_id), log=logged.append),
     )
     assert provider.peak == 2
     assert [c.scene_id for c in clips] == seen == ["intro", "outro"]
@@ -179,5 +190,7 @@ def test_nothing_is_logged_when_every_clip_is_cached(tmp_path: Path) -> None:
     cache = AudioCache(tmp_path)
     synthesize_spec(parse_spec(SPEC, Path("t.narratty.yaml")), ToneProvider(), cache)
     logged: list[str] = []
-    synthesize_spec(parse_spec(SPEC, Path("t.narratty.yaml")), ToneProvider(), cache, log=logged.append)
+    synthesize_spec(
+        parse_spec(SPEC, Path("t.narratty.yaml")), ToneProvider(), cache, SynthesisOptions(log=logged.append)
+    )
     assert logged == []

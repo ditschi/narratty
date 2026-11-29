@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 APP = "narratty"
@@ -28,21 +28,22 @@ def host_path(path: Path) -> Path:
     return Path(host) / path.relative_to(CONTAINER_OUTPUT)
 
 
+def app_dir(kind: str, variable: str, env: Mapping[str, str] | None = None) -> Path:
+    """``$variable`` when set, else platformdirs' ``user_<kind>_path`` for narratty."""
+    env = os.environ if env is None else env
+    if override := env.get(variable):
+        return Path(override).expanduser()
+    import platformdirs
+
+    locate: Callable[[str], Path] = getattr(platformdirs, f"user_{kind}_path")
+    return locate(APP)
+
+
 def data_dir(env: Mapping[str, str] | None = None) -> Path:
     """Directory for downloaded voices and models."""
-    env = os.environ if env is None else env
-    if override := env.get("NARRATTY_DATA_DIR"):
-        return Path(override).expanduser()
-    from platformdirs import user_data_path
-
-    return user_data_path(APP)
+    return app_dir("data", "NARRATTY_DATA_DIR", env)
 
 
 def cache_dir(env: Mapping[str, str] | None = None) -> Path:
     """Directory for the audio cache and other disposable files."""
-    env = os.environ if env is None else env
-    if override := env.get("NARRATTY_CACHE_DIR"):
-        return Path(override).expanduser()
-    from platformdirs import user_cache_path
-
-    return user_cache_path(APP)
+    return app_dir("cache", "NARRATTY_CACHE_DIR", env)

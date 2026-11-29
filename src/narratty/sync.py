@@ -16,6 +16,8 @@ sync: a longer scene only adds silence. What breaks sync is narration running pa
 the end of its scene (:func:`overruns`), into the next scene's picture and voice.
 """
 
+# aihealth: disable=primitive_obsession -- marker arithmetic: positions in the video are ms by scene id or cue
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -102,23 +104,35 @@ class Overrun:
         return f"{self.scene_id} ({self.overrun_ms / 1000:.2f}s over: {self.cause})"
 
 
+@dataclass(frozen=True)
+class RecordedScenes:
+    """Where the visible scenes start in the video (by scene id) and where the last one ends."""
+
+    starts: Mapping[str, int]
+    end_ms: int
+
+    @classmethod
+    def from_markers(
+        cls, scene_starts: Mapping[str, int], cues: Mapping[str, int], video_ms: int
+    ) -> RecordedScenes:
+        """The recorded scenes; the last ends at the end cue, else with the video."""
+        return cls(scene_starts, end_of_scenes(cues, video_ms))
+
+
 def overruns(
-    timeline: Timeline,
-    scene_starts: Mapping[str, int],
-    end_ms: int,
-    placed: Mapping[str, int],
-    wanted: Mapping[str, int],
+    timeline: Timeline, recorded: RecordedScenes, placed: Mapping[str, int], wanted: Mapping[str, int]
 ) -> list[Overrun]:
     """Narrated scenes whose clip, at ``placed``, ends after the scene does.
 
     ``wanted`` is where each clip should have started; ``placed`` where the narration
     track put it (later when the clip before it ran over).
     """
-    ends = scene_ends(timeline, scene_starts, end_ms)
+    ends = scene_ends(timeline, recorded.starts, recorded.end_ms)
+    in_video = placed.keys() & ends.keys()
     found = []
     for timing in timeline.scenes:
         scene_id = timing.scene_id
-        if scene_id not in placed or scene_id not in ends or not timing.audio_ms:
+        if scene_id not in in_video or not timing.audio_ms:
             continue
         over = placed[scene_id] + timing.audio_ms - ends[scene_id]
         if over > OVERRUN_GRACE_MS:
@@ -128,7 +142,7 @@ def overruns(
                     over,
                     timing.audio_ms,
                     timing.length_ms,
-                    ends[scene_id] - scene_starts[scene_id],
+                    ends[scene_id] - recorded.starts[scene_id],
                     max(0, placed[scene_id] - wanted.get(scene_id, placed[scene_id])),
                 )
             )

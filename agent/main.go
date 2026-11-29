@@ -40,49 +40,78 @@ func run(args []string) int {
 	if len(args) == 0 {
 		return usage()
 	}
-	command, args := args[0], args[1:]
-	flags := flag.NewFlagSet(command, flag.ContinueOnError)
-	socket := flags.String("socket", "", "Unix socket path, or @name for an abstract socket")
-	switch command {
+	name := args[0]
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	c := command{
+		flags:  flags,
+		socket: flags.String("socket", "", "Unix socket path, or @name for an abstract socket"),
+		args:   args[1:],
+	}
+	switch name {
 	case "serve":
-		workdir := flags.String("workdir", "", "start shells in this directory")
-		once := flags.Bool("once", false, "exit when the first shell has ended")
-		if flags.Parse(args) != nil || *socket == "" {
-			return usage()
-		}
-		if err := serve(*socket, *workdir, *once); err != nil {
-			fmt.Fprintln(os.Stderr, "narratty-agent:", err)
-			return 1
-		}
-		return 0
+		return c.runServe()
 	case "connect":
-		var env stringList
-		flags.Var(&env, "env", "also forward this environment variable (repeatable)")
-		cwd := flags.String("cwd", "", "start the shell in this directory")
-		if flags.Parse(args) != nil || *socket == "" || flags.NArg() == 0 {
-			return usage()
-		}
-		code, err := connect(*socket, flags.Args(), append(defaultForward(), env...), *cwd)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "narratty-agent:", err)
-			return 1
-		}
-		return code
+		return c.runConnect()
 	case "ping":
-		wait := flags.Duration("wait", 0, "keep trying this long")
-		if flags.Parse(args) != nil || *socket == "" {
-			return usage()
-		}
-		if err := ping(*socket, *wait); err != nil {
-			fmt.Fprintln(os.Stderr, "narratty-agent:", err)
-			return 1
-		}
-		return 0
+		return c.runPing()
 	case "version":
 		fmt.Println(version)
 		return 0
 	}
 	return usage()
+}
+
+// command is one subcommand's flags and arguments; every subcommand but version
+// needs --socket.
+type command struct {
+	flags  *flag.FlagSet
+	socket *string
+	args   []string
+}
+
+// parse parses the arguments and reports whether they are valid and name a socket.
+func (c command) parse() bool {
+	return c.flags.Parse(c.args) == nil && *c.socket != ""
+}
+
+func (c command) runServe() int {
+	workdir := c.flags.String("workdir", "", "start shells in this directory")
+	once := c.flags.Bool("once", false, "exit when the first shell has ended")
+	if !c.parse() {
+		return usage()
+	}
+	return report(serve(*c.socket, *workdir, *once))
+}
+
+func (c command) runConnect() int {
+	var env stringList
+	c.flags.Var(&env, "env", "also forward this environment variable (repeatable)")
+	cwd := c.flags.String("cwd", "", "start the shell in this directory")
+	if !c.parse() || c.flags.NArg() == 0 {
+		return usage()
+	}
+	code, err := connect(*c.socket, c.flags.Args(), append(defaultForward(), env...), *cwd)
+	if err != nil {
+		return report(err)
+	}
+	return code
+}
+
+func (c command) runPing() int {
+	wait := c.flags.Duration("wait", 0, "keep trying this long")
+	if !c.parse() {
+		return usage()
+	}
+	return report(ping(*c.socket, *wait))
+}
+
+// report prints a failed command's error and returns its exit status.
+func report(err error) int {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "narratty-agent:", err)
+		return 1
+	}
+	return 0
 }
 
 // defaultForward lists the client variables every shell gets: the terminal type

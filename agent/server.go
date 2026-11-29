@@ -85,74 +85,102 @@ func handle(conn net.Conn, workdir string) bool {
 		_ = out.write(frameError, []byte("no command given"))
 		return false
 	}
-	master, slave, err := openPTY()
+	if h.Cwd == "" {
+		h.Cwd = workdir
+	}
+	cmd, master, err := startShell(h)
 	if err != nil {
 		_ = out.write(frameError, []byte(err.Error()))
 		return false
 	}
 	defer master.Close()
+	shell{reader: reader, out: out, cmd: cmd, master: master}.run()
+	return true
+}
+
+// startShell starts the header's command in a new pseudo-terminal and returns the
+// command and the terminal's master side.
+func startShell(h header) (*exec.Cmd, *os.File, error) {
+	master, slave, err := openPTY()
+	if err != nil {
+		return nil, nil, err
+	}
 	_ = setSize(master, h.Rows, h.Cols)
 	cmd := exec.Command(h.Argv[0], h.Argv[1:]...)
 	cmd.Env = mergeEnv(os.Environ(), h.Env)
-	cmd.Dir = workdir
-	if h.Cwd != "" {
-		cmd.Dir = h.Cwd
-	}
+	cmd.Dir = h.Cwd
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	err = cmd.Start()
 	slave.Close()
 	if err != nil {
-		_ = out.write(frameError, []byte(fmt.Sprintf("cannot start %s: %v", h.Argv[0], err)))
-		return false
+		master.Close()
+		return nil, nil, fmt.Errorf("cannot start %s: %v", h.Argv[0], err)
 	}
-	pid := cmd.Process.Pid
+	return cmd, master, nil
+}
 
-	go func() { // client → shell
-		for {
-			kind, payload, err := readFrame(reader)
-			if err != nil { // the client went away: hang up like a closed terminal
-				_ = syscall.Kill(-pid, syscall.SIGHUP)
-				return
-			}
-			switch kind {
-			case frameInput:
-				_, _ = master.Write(payload)
-			case frameResize:
-				if rows, cols, ok := decodeResize(payload); ok {
-					_ = setSize(master, rows, cols)
-				}
+// shell is a running shell command, its pseudo-terminal and the client's connection.
+type shell struct {
+	reader *bufio.Reader
+	out    *frameWriter
+	cmd    *exec.Cmd
+	master *os.File
+}
+
+// run relays between client and shell until the shell has ended, then sends its
+// exit code.
+func (s shell) run() {
+	go s.forwardInput()
+	drained := s.forwardOutput()
+	_ = s.cmd.Wait()
+	// Background jobs may keep the terminal open; do not wait for them for long.
+	select {
+	case <-drained:
+	case <-time.After(300 * time.Millisecond):
+		_ = s.master.SetReadDeadline(time.Now())
+		<-drained
+	}
+	_ = s.out.exit(exitCode(s.cmd.ProcessState))
+}
+
+// forwardInput passes keystrokes and size changes from the client to the shell.
+func (s shell) forwardInput() {
+	for {
+		kind, payload, err := readFrame(s.reader)
+		if err != nil { // the client went away: hang up like a closed terminal
+			_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGHUP)
+			return
+		}
+		switch kind {
+		case frameInput:
+			_, _ = s.master.Write(payload)
+		case frameResize:
+			if rows, cols, ok := decodeResize(payload); ok {
+				_ = setSize(s.master, rows, cols)
 			}
 		}
-	}()
+	}
+}
 
+// forwardOutput passes the terminal's output to the client; the channel closes
+// once every process has closed the terminal or the client is gone.
+func (s shell) forwardOutput() <-chan struct{} {
 	drained := make(chan struct{})
-	go func() { // shell → client
+	go func() {
 		defer close(drained)
 		buf := make([]byte, 32*1024)
 		for {
-			n, err := master.Read(buf)
-			if n > 0 {
-				if out.write(frameOutput, buf[:n]) != nil {
-					return
-				}
+			n, err := s.master.Read(buf)
+			if n > 0 && s.out.write(frameOutput, buf[:n]) != nil {
+				return
 			}
 			if err != nil { // EIO once every process has closed the terminal
 				return
 			}
 		}
 	}()
-
-	_ = cmd.Wait()
-	// Background jobs may keep the terminal open; do not wait for them for long.
-	select {
-	case <-drained:
-	case <-time.After(300 * time.Millisecond):
-		_ = master.SetReadDeadline(time.Now())
-		<-drained
-	}
-	_ = out.exit(exitCode(cmd.ProcessState))
-	return true
+	return drained
 }
 
 func exitCode(state *os.ProcessState) int {
