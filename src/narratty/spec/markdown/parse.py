@@ -10,7 +10,8 @@ from __future__ import annotations
 import re
 import shlex
 import unicodedata
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from markdown_it import MarkdownIt
@@ -114,6 +115,42 @@ _DETAILS_CLOSE = re.compile(r"</details\s*>", re.IGNORECASE)
 _DROPPED = {"code_block": "indented code block"}
 
 
+@dataclass(frozen=True)
+class _Where:
+    """What a paragraph is in: a list item, a quote (its first paragraph), an admonition."""
+
+    item: bool = False
+    quote: bool = False
+    callout: tuple[str, str | None] | None = None
+    """``(type, title)`` of the admonition this is the first block of."""
+
+    def spoken(self, inline: SyntaxTreeNode) -> tuple[str, tuple[str, str | None] | None]:
+        """The words of a paragraph (footnotes marked) and the callout it opens."""
+        text = _plain(inline, refs=True)
+        if self.item:
+            text = _TASK.sub("", text)  # a task list item: "[ ] " or "[x] "
+        if self.quote and (alert := _ALERT.match(text)):
+            return text[alert.end() :], (alert[1].lower(), None)
+        return text, self.callout
+
+    def finished(self, text: str) -> str:
+        """``text`` ending a sentence, as a list item is said."""
+        if self.item and _unfinished(text):
+            return text + "."
+        return text
+
+    def source(self, inline: SyntaxTreeNode) -> str:
+        """The inline Markdown of a paragraph, without a task list marker."""
+        return _TASK.sub("", inline.content) if self.item else inline.content
+
+
+_TOP = _Where()
+
+
+def _unfinished(text: str) -> bool:
+    return bool(text) and not text.endswith(SENTENCE_END)
+
+
 def parse_blocks(lines: list[Line]) -> list[Block]:
     """The blocks of ``lines`` in reading order."""
     parser = MarkdownIt("commonmark").enable("table").use(admon_plugin).use(footnote_plugin)
@@ -145,48 +182,42 @@ class _Walker:
         line = self.lines[min(node.map[0], len(self.lines) - 1)] if node.map else self.lines[-1]
         return line.file, line.number
 
-    def walk(
-        self,
-        nodes: list[SyntaxTreeNode],
-        *,
-        item: bool = False,
-        quote: bool = False,
-        callout: tuple[str, str | None] | None = None,
-    ) -> None:
+    def walk(self, nodes: list[SyntaxTreeNode], where: _Where = _TOP) -> None:
         details = 0  # open <details> blocks: left out with everything inside
         for node in nodes:
-            if callout is not None and node.type != "paragraph":
+            if where.callout is not None and node.type != "paragraph":
                 # The admonition starts with a block: its type is said on its own.
-                self.blocks.append(Text(*self.at(node), "", callout=callout))
+                self.blocks.append(Text(*self.at(node), "", callout=where.callout))
             if node.type == "html_block":
                 details = self.html(node, details)
             elif details:
                 continue
             elif node.type == "paragraph":
-                self.text(node, item=item, quote=quote, callout=callout)
-                quote = False  # only a quote's first paragraph carries an alert marker
+                self.text(node, where)
+                where = replace(where, quote=False)  # only a quote's first paragraph carries an alert
             else:
                 self.block(node)
-            callout = None
+            where = replace(where, callout=None)
 
     def block(self, node: SyntaxTreeNode) -> None:
-        if node.type == "heading":
-            self.heading(node)
-        elif node.type in ("bullet_list", "ordered_list"):
-            for list_item in node.children:
-                self.walk(list_item.children, item=True)
-        elif node.type == "blockquote":
-            self.walk(node.children, quote=True)
-        elif node.type == "admonition":
-            self.admonition(node)
-        elif node.type == "fence":
-            self.blocks.append(self.code(node))
-        elif node.type == "table":
-            self.blocks.append(self.table(node))
-        elif node.type == "footnote_block":
-            self.footnote_definitions(node)
+        handler = _BLOCKS.get(node.type)
+        if handler is not None:
+            handler(self, node)
         elif node.type in _DROPPED:
             self.blocks.append(Dropped(*self.at(node), _DROPPED[node.type]))
+
+    def list_items(self, node: SyntaxTreeNode) -> None:
+        for list_item in node.children:
+            self.walk(list_item.children, _Where(item=True))
+
+    def quote(self, node: SyntaxTreeNode) -> None:
+        self.walk(node.children, _Where(quote=True))
+
+    def fence(self, node: SyntaxTreeNode) -> None:
+        self.blocks.append(self.code(node))
+
+    def table_block(self, node: SyntaxTreeNode) -> None:
+        self.blocks.append(self.table(node))
 
     def admonition(self, node: SyntaxTreeNode) -> None:
         if node.markup == "???":  # collapsed: left out with everything inside
@@ -196,7 +227,7 @@ class _Walker:
         kind = str(node.meta.get("tag", "")).lower()
         self.walk(
             [child for child in node.children if child.type != "admonition_title"],
-            callout=(kind, title["title"] or None if title else None),
+            _Where(callout=(kind, title["title"] or None if title else None)),
         )
 
     def footnote_definitions(self, node: SyntaxTreeNode) -> None:
@@ -222,33 +253,28 @@ class _Walker:
         slug = _unique(anchor or slugify(title), self.slugs)
         self.blocks.append(Heading(*self.at(node), int(node.tag[1]), title, slug))
 
-    def text(
-        self, node: SyntaxTreeNode, *, item: bool, quote: bool, callout: tuple[str, str | None] | None
-    ) -> None:
-        if node.children and (image := _only_image(node.children[0])) is not None:
+    def text(self, node: SyntaxTreeNode, where: _Where) -> None:
+        if node.children:
+            self.paragraph(node, node.children[0], where)
+        elif where.callout is not None:
+            self.blocks.append(Text(*self.at(node), "", callout=where.callout, item=where.item))
+
+    def paragraph(self, node: SyntaxTreeNode, inline: SyntaxTreeNode, where: _Where) -> None:
+        if (image := _only_image(inline)) is not None:
             self.blocks.append(Image(*self.at(node), str(image.attrs.get("src", "")), _plain(image)))
             return
-        for _ in _images(node.children[0]) if node.children else []:
+        for _ in _images(inline):
             self.blocks.append(Dropped(*self.at(node), "image", "left out (inline image)"))
-        text = _plain(node.children[0], refs=True) if node.children else ""
-        if item:
-            text = _TASK.sub("", text)  # a task list item: "[ ] " or "[x] "
-        if quote and (alert := _ALERT.match(text)):
-            text = text[alert.end() :]
-            callout = (alert[1].lower(), None)
+        text, callout = where.spoken(inline)
         text, refs = _footnote_refs(text)
-        if callout is None and (
-            not text or _HEADING_ATTRS.fullmatch(text)
-        ):  # empty, an image, `{ .annotate }`
+        if callout is None and _blank_or_attrs(text):  # empty, an image, `{ .annotate }`
             return
-        if item and text and not text.endswith(SENTENCE_END):
-            text += "."
-        links = tuple(_links(node.children[0])) if node.children else ()
+        text = where.finished(text)
         notes = tuple((_sentence_end(text, at), self.footnotes.get(label, "")) for at, label in refs)
-        source = node.children[0].content if node.children else ""
-        if item:
-            source = _TASK.sub("", source)
-        self.blocks.append(Text(*self.at(node), text, links, callout, notes, item, source))
+        links = tuple(_links(inline))
+        self.blocks.append(
+            Text(*self.at(node), text, links, callout, notes, where.item, where.source(inline))
+        )
 
     def code(self, node: SyntaxTreeNode) -> Code:
         lang, attrs = parse_info(node.info)
@@ -281,6 +307,18 @@ class _Walker:
         )
 
 
+_BLOCKS: dict[str, Callable[[_Walker, SyntaxTreeNode], None]] = {
+    "heading": _Walker.heading,
+    "bullet_list": _Walker.list_items,
+    "ordered_list": _Walker.list_items,
+    "blockquote": _Walker.quote,
+    "admonition": _Walker.admonition,
+    "fence": _Walker.fence,
+    "table": _Walker.table_block,
+    "footnote_block": _Walker.footnote_definitions,
+}
+
+
 def parse_info(info: str) -> tuple[str, dict[str, str]]:
     """Language and attributes of a fence line; ``#`` holds the id.
 
@@ -309,12 +347,21 @@ def block_options(text: str) -> tuple[str, ...]:
 
 def _only_image(inline: SyntaxTreeNode) -> SyntaxTreeNode | None:
     """The image when it is all there is in the paragraph (an attr_list may follow)."""
-    images = [child for child in inline.children if child.type == "image"]
-    rest = "".join(child.content for child in inline.children if child.type == "text").strip()
-    others = [child for child in inline.children if child.type not in ("image", "text", "softbreak")]
-    if len(images) == 1 and not others and (not rest or _HEADING_ATTRS.fullmatch(rest)):
-        return images[0]
-    return None
+    by_type: dict[str, list[SyntaxTreeNode]] = {}
+    for child in inline.children:
+        by_type.setdefault(child.type, []).append(child)
+    images = by_type.pop("image", [])
+    texts = by_type.pop("text", [])
+    by_type.pop("softbreak", None)
+    if len(images) != 1 or by_type:  # anything else: more than an image
+        return None
+    rest = "".join(text.content for text in texts).strip()
+    return images[0] if _blank_or_attrs(rest) else None
+
+
+def _blank_or_attrs(text: str) -> bool:
+    """Nothing to say: no text, or only an attr_list (``{ .annotate }``)."""
+    return not text or _HEADING_ATTRS.fullmatch(text) is not None
 
 
 def _images(node: SyntaxTreeNode) -> list[SyntaxTreeNode]:
