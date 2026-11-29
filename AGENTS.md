@@ -30,8 +30,9 @@
   with a parameter object or dataclass where that makes the code better; otherwise leave
   the finding, or suppress it with a reason.
 - Always pass `--config .aihealth.toml` when calling aihealth directly (the nox session does),
-  and scan from the repository root: its `[[overrides]]` turns Primitive Obsession off for
-  `tests/*` (owner decision Q18.1) and matches paths relative to the scanned folder. The
+  and scan directories from the repository root: its `[[overrides]]` turns Primitive Obsession
+  off for `tests/*` (owner decision Q18.1), and a directory scan matches paths relative to
+  that directory. The
   profile lives only there; aihealth is pinned only in the `code-health` dependency group.
 - ruff has no structure rules (`C90`); aihealth is the one source for structure smells.
 - The project skills `py-complexity` and `py-code-health` (`.claude/skills/`, pinned in

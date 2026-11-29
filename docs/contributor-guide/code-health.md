@@ -25,9 +25,9 @@ nox -s code-health -- scan src/narratty/build.py -v   # one file, every finding
 `delta` names every new or worsened smell with `path:line` and a fix hint, and exits with
 1 when health got worse. The session always passes `--config .aihealth.toml`: `aihealth
 scan <folder>` otherwise looks for the file in that folder and silently falls back to its
-defaults. `scan . --report` writes `AI-HEALTH.md`, which git ignores. Scan from the
-repository root or name files with their `tests/` prefix: the test override (see
-[Profile](#profile)) matches paths relative to the scanned folder.
+defaults. `scan . --report` writes `AI-HEALTH.md`, which git ignores. Scan directories
+from the repository root: a directory scan matches the test override (see
+[Profile](#profile)) against paths relative to that directory.
 
 aihealth is pinned once, in the `code-health` dependency group of `pyproject.toml` (a git
 commit, locked in `uv.lock`), so every run comes from uv's cache. On first use it
@@ -59,19 +59,18 @@ cyclomatic complexity above 9, functions above 70 code lines, nesting 4 deep, 2 
 ## Gate
 
 - **pre-commit**: `aihealth delta --staged` fails when staged changes make code health
-  worse; new files may not have any smell. aihealth reports unknown suppression names
-  itself; a pygrep hook still rejects suppressions without a reason after ` -- `, which
-  aihealth does not check.
+  worse; new files may not have any smell. aihealth lists unknown suppression names in its
+  output but does not fail on them and does not require a reason, so a pygrep hook rejects
+  suppressions without a reason after ` -- `.
 - **Pull requests**: `aihealth delta` from the merge base to `HEAD`. In a pull request
   `HEAD` is GitHub's test merge commit, and its merge base with the base branch is the base
   tip it was built on, so the delta covers exactly the pull request's changes. Then no
-  component (`src/narratty`, `agent`, `docker`, `examples`) may score lower than at the
-  merge base: a short shell loop in the workflow scans each component there and passes its
-  score to aihealth's own `scan --fail-under`. `tests` is left out: scanning a subfolder
-  makes paths relative to it, so the test override would not apply; the delta covers test
-  files.
-  That loop is the only logic of our own; aihealth compares files, not components. `aihealth scan` writes the report into the
-  job summary. The tree-sitter grammars are cached.
+  component (`src/narratty`, `tests`, `agent`, `docker`, `examples`) may score lower than at
+  the merge base. A short shell step scans both trees from their root (so the test override
+  applies) and takes each component's score as aihealth's LoC-weighted mean of its files
+  with `jq`.
+  That step is the only logic of our own; aihealth compares files, not components.
+  `aihealth scan` writes the report into the job summary. The tree-sitter grammars are cached.
 - The delta tolerance of 0 is the ratchet: nothing may get worse, so the score only rises.
   No gate fails on a score below 9.5 yet; `scan --fail-under 9.5` can join once the
   repository is there.
@@ -102,8 +101,8 @@ approaches are compared; it is kept in German like that outline.
 ### 1. Messumfang
 
 aihealth bewertet alle Dateien in seinen Sprachen: Python unter `src/`, `tests/`
-und `noxfile.py`, Go in `agent/`, Shell-Skripte in `docker/` und `examples/` (200 Dateien,
-22.979 Codezeilen). Ausgeschlossen (`[scan] exclude`): das generierte
+und `noxfile.py`, Go in `agent/`, Shell-Skripte in `docker/` und `examples/` (197 Dateien,
+22.901 Codezeilen). Ausgeschlossen (`[scan] exclude`): das generierte
 `src/narratty/_version.py`, die mkdocs-Ausgabe `site/`, `.nox/` und fremde Agent-Skills
 unter `.claude/skills/` (unveränderte Kopien laut `skills-lock.json`). Nicht bewertet werden
 YAML-Specs, Markdown, Dockerfiles und CI-Workflows; dafür hat aihealth keine Sprache, und
@@ -155,7 +154,7 @@ Mittelwert.
 `--format markdown` für Agents und Berichte oder `--format json` (Dateien mit `findings`:
 `smell`, `line`, `symbol`, `value`, `threshold`, `hint`, `penalty`). Der Modus für geänderte
 Dateien ist `delta`. Laufzeit: `aihealth --version` 0,3 s aus dem Cache, `delta` über den
-Branch wenige Sekunden, `scan .` 6–15 s, der Komponenten-Vergleich etwa 10 s (acht `scan`-Läufe). aihealth
+Branch wenige Sekunden, `scan .` 6–15 s, der Komponenten-Vergleich etwa 15 s (zwei `scan`-Läufe). aihealth
 bietet zusätzlich einen MCP-Server und Claude-Code-Hooks; beides ist hier nicht
 eingerichtet.
 
@@ -163,8 +162,8 @@ eingerichtet.
 
 pre-commit: `code-health` (`delta --staged`) und `aihealth-disable-reason` (pygrep, Regex
 `aihealth:[ \t]*disable=(?![\w, \t]+-- .{10})`). PR-Workflow: `delta` von der Merge-Base
-zu `HEAD`, Komponenten-Vergleich (Shell-Schleife: Score je Komponente an der Merge-Base, dann
-`aihealth scan <Komponente> --fail-under <Score>`), `scan` als
+zu `HEAD`, Komponenten-Vergleich (je ein `scan` beider Stände vom Root aus, Score je Komponente
+per `jq` als LoC-gewichteter Mittelwert, darf nicht sinken), `scan` als
 Bericht in der Job-Zusammenfassung (läuft auch, wenn das Delta scheitert) und Cache für
 die Grammatiken. Ratchet: Toleranz 0, also keine Verschlechterung; ein Mindest-Score von 9.5
 wird noch nicht erzwungen. Eine Baseline-Datei braucht aihealth dafür nicht.
@@ -220,9 +219,9 @@ Suppression-Kommentar fällt nicht auf (daher der pygrep-Hook). Unter strict sch
 frisch geschriebene kleine Hilfsmodule an Primitive Obsession (30 %); typer-Befehle und
 Test-Helfer haben naturgemäß viele `str`- und `int`-Parameter. Übertragbar: Pin auf einen
 Commit in einer uv dependency group, `--config` immer ausdrücklich, Delta gegen die
-Merge-Base, Komponenten-Vergleich über `scan --fail-under` statt eigenem Skript,
+Merge-Base, Komponenten-Vergleich per Root-Scan und `jq` statt eigenem Skript,
 pygrep-Hook für Begründungen. Grundsatz: keine eigene Logik, wo aihealth es selbst kann;
-übrig ist nur die Shell-Schleife für die Komponenten. Projektspezifisch: die
+übrig ist nur der Shell-Schritt für die Komponenten. Projektspezifisch: die
 Komponentenliste. Der eigene Prototyp-Checker (stdlib-AST, etwa 1.000 Zeilen) und ein
 kurzzeitiges Python-Skript für den Komponenten-Vergleich wurden wieder entfernt; beide
 bleiben in der Git-Historie von #70.

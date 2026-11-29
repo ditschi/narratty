@@ -105,21 +105,31 @@ jobs:
       # base tip it was built on, so the delta covers exactly the PR's changes.
       - name: Code health (aihealth delta)
         run: nox -s code-health -- delta --base "$(git merge-base origin/${{ github.base_ref }} HEAD)" --head HEAD
-      # No component may score lower than at the merge base: aihealth scores each one there,
-      # and its own `scan --fail-under` judges the PR. Missing components are skipped. Not
-      # `tests`: scanning a subfolder makes paths relative to it, so the [[overrides]] for
-      # tests/* would not apply; the delta step covers test files.
+      # No component may score lower than at the merge base. Both trees are scanned from their
+      # root, so the [[overrides]] for tests/* apply (in a subfolder scan paths would be
+      # relative to it); a component's score is aihealth's LoC-weighted mean of its files.
       - name: Code health (component scores)
         run: |
           base_tree="$RUNNER_TEMP/code-health-base"
           git worktree add --detach "$base_tree" "$(git merge-base origin/${{ github.base_ref }} HEAD)"
           aihealth() { uv run --quiet --locked --isolated --only-group code-health aihealth "$@"; }
-          for component in src/narratty agent docker examples; do
-            [ -d "$base_tree/$component" ] || continue
-            before="$(aihealth scan "$base_tree/$component" --config .aihealth.toml --format json | jq -r .score)"
-            echo "$component: at least $before"
-            aihealth scan "$component" --config .aihealth.toml --fail-under "$before" > /dev/null
+          aihealth scan "$base_tree" --config .aihealth.toml --format json > "$RUNNER_TEMP/base.json"
+          aihealth scan . --config .aihealth.toml --format json > "$RUNNER_TEMP/head.json"
+          score() {
+            jq -r --arg dir "$2/" '[.files[] | select((.path | startswith($dir)) and .loc > 0)]
+              | if length == 0 then empty else (map(.score * .loc) | add) / (map(.loc) | add) * 100 | round / 100 end' "$1"
+          }
+          failed=0
+          for component in src/narratty tests agent docker examples; do
+            before="$(score "$RUNNER_TEMP/base.json" "$component")"
+            after="$(score "$RUNNER_TEMP/head.json" "$component")"
+            echo "$component: ${before:--} -> ${after:--}"
+            if [ -n "$before" ] && [ -n "$after" ] && awk -v a="$after" -v b="$before" 'BEGIN { exit !(a < b) }'; then
+              echo "::error::code health of $component dropped from $before to $after"
+              failed=1
+            fi
           done
+          exit "$failed"
       - name: Code health report
         if: ${{ !cancelled() }}
         run: nox -s code-health -- scan . --format markdown >> "$GITHUB_STEP_SUMMARY"
