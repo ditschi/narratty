@@ -26,7 +26,7 @@ def tts_command(
     from narratty.spec import load_spec
     from narratty.tts.lexicon import load_lexicon
     from narratty.tts.registry import get_provider
-    from narratty.tts.synth import synthesize_spec
+    from narratty.tts.synth import SynthesisOptions, synthesize_spec
     from narratty.ui.console import err, out
 
     code = delegate("tts", spec, runtime=runtime, image=image)
@@ -39,8 +39,7 @@ def tts_command(
             loaded,
             provider,
             AudioCache(cache_dir()),
-            download=not offline,
-            lexicon=load_lexicon(spec, loaded.tts),
+            SynthesisOptions(download=not offline, lexicon=load_lexicon(spec, loaded.tts)),
         )
 
     table = Table(show_header=True, header_style="bold")

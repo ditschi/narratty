@@ -19,17 +19,28 @@ from pathlib import Path
 from typing import Any
 
 
-def clip_key(provider: str, voice: str, text: str, model_version: str, options: Mapping[str, Any]) -> str:
-    """Stable sha256 key of one narration clip."""
-    payload = {
-        "provider": provider,
-        "voice": voice,
-        "text": text,
-        "model_version": model_version,
-        "options": dict(sorted(options.items())),
-    }
-    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+@dataclass(frozen=True)
+class ClipSource:
+    """Everything that changes how one narration clip sounds."""
+
+    provider: str
+    voice: str
+    text: str
+    model_version: str
+    options: Mapping[str, Any]
+
+    @property
+    def key(self) -> str:
+        """Stable sha256 key of the clip."""
+        payload = {
+            "provider": self.provider,
+            "voice": self.voice,
+            "text": self.text,
+            "model_version": self.model_version,
+            "options": dict(sorted(self.options.items())),
+        }
+        blob = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -42,7 +53,7 @@ class CacheStats:
 
 
 class AudioCache:
-    """WAV clips keyed by :func:`clip_key`."""
+    """WAV clips keyed by :attr:`ClipSource.key`."""
 
     def __init__(self, root: Path) -> None:
         self.root = root / "audio"

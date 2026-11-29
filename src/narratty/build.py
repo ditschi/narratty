@@ -28,7 +28,7 @@ from narratty.sync import Overrun, end_of_scenes, linear_starts, narration_start
 from narratty.timeline import Timeline, build_timeline
 from narratty.tts.lexicon import load_lexicon
 from narratty.tts.registry import get_provider
-from narratty.tts.synth import Clip, synthesize_spec
+from narratty.tts.synth import Clip, SynthesisOptions, synthesize_spec
 from narratty.workspace import PreparedWorkspace, export_artifacts, prepare_workspace
 
 if TYPE_CHECKING:
@@ -103,7 +103,10 @@ def plan(
     provider = get_provider(spec.tts.provider, data_dir())
     lexicon = load_lexicon(spec_path, spec.tts)
     clips = synthesize_spec(
-        spec, provider, AudioCache(cache_dir()), download=not offline, lexicon=lexicon, log=log
+        spec,
+        provider,
+        AudioCache(cache_dir()),
+        SynthesisOptions(download=not offline, lexicon=lexicon, log=log),
     )
     timeline = build_timeline(spec, {clip.scene_id: clip.duration_ms for clip in clips}, measured)
     return Plan(spec_path, spec, tuple(clips), timeline)

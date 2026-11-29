@@ -62,13 +62,12 @@ def match_runs(spec: Spec, took: Sequence[tuple[str, int | None]]) -> dict[Locat
     position = 0
     for location, command in _runs(spec):
         last = command.split("\n")[-1].strip()
-        for index in range(position, len(took)):
-            line, ms = took[index]
-            if line == last:
-                if ms is not None:
-                    found[location] = ms
-                position = index + 1
-                break
+        index = next((i for i in range(position, len(took)) if took[i][0] == last), None)
+        if index is None:
+            continue
+        if (ms := took[index][1]) is not None:
+            found[location] = ms
+        position = index + 1
     return found
 
 

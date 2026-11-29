@@ -1,5 +1,7 @@
 """The provider protocol and helpers shared by the providers."""
 
+# aihealth: disable=primitive_obsession -- provider protocol: voice ids and text are the engines' own API
+
 from __future__ import annotations
 
 import difflib
