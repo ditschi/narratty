@@ -33,13 +33,19 @@ def _pixel(video: Path, seconds: float) -> tuple[int, ...]:
     return tuple(raw[:3])
 
 
-def test_an_overlay_shows_only_in_its_interval(tmp_path: Path) -> None:
+def _inputs(tmp_path: Path, color: str, seconds: int) -> tuple[Path, Path, Path]:
+    """A silent single-colour video, a silent voice track and the muxed output's path."""
     video, audio, out = tmp_path / "silent.mp4", tmp_path / "voice.wav", tmp_path / "out.mp4"
     _ffmpeg(
-        "-f", "lavfi", "-i", f"color=c=black:s={SIZE}x{SIZE}:r=25:d=6",
+        "-f", "lavfi", "-i", f"color=c={color}:s={SIZE}x{SIZE}:r=25:d={seconds}",
         "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video),
     )  # fmt: skip
-    _ffmpeg("-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "6", str(audio))
+    _ffmpeg("-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", f"{seconds}", str(audio))
+    return video, audio, out
+
+
+def test_an_overlay_shows_only_in_its_interval(tmp_path: Path) -> None:
+    video, audio, out = _inputs(tmp_path, "black", 6)
     png = tmp_path / "overlay.png"
     Image.new("RGBA", (SIZE, SIZE), (255, 255, 255, 255)).save(png)
 
@@ -53,12 +59,7 @@ def test_an_overlay_shows_only_in_its_interval(tmp_path: Path) -> None:
 
 
 def test_the_frame_band_has_the_terminals_background(tmp_path: Path) -> None:
-    video, audio, out = tmp_path / "silent.mp4", tmp_path / "voice.wav", tmp_path / "out.mp4"
-    _ffmpeg(
-        "-f", "lavfi", "-i", f"color=c=0x3060c0:s={SIZE}x{SIZE}:r=25:d=2",
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video),
-    )  # fmt: skip
-    _ffmpeg("-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "2", str(audio))
+    video, audio, out = _inputs(tmp_path, "0x3060c0", 2)
 
     media.mux(video, audio, out, options=media.MuxOptions(band=16))
 
