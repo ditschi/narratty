@@ -156,6 +156,8 @@ def necessary_imports(session: nox.Session) -> None:
         "pyproject.toml",
         "--deps-parser-choice",
         "pyproject.toml",
+        "--ignore-undeclared",
+        "pydantic_core",  # ships with pydantic, which documents importing ErrorDetails from it
         "--ignore-unused",
         "piper-tts",  # run as a subprocess (`python -m piper`), never imported
         "aihealth",  # code health CLI (dependency group), never imported

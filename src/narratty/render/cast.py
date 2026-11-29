@@ -43,6 +43,7 @@ from narratty.render.script import (
     WaitScreen,
 )
 from narratty.render.shell_hooks import SHELL_ARGV
+from narratty.render.waits import TimedOutWait as TimedOutWait
 from narratty.spec.model import Terminal
 from narratty.timeline import timelapse_layout
 
@@ -443,37 +444,6 @@ class Recorder:
             row.removesuffix("\r").rsplit("\r", 1)[-1] for row in text.split("\n")[1:-1]
         ]  # not the typed line, not the last
         return any(row.startswith(self.prompt) for row in rows)
-
-
-PATTERN_HINT = "Check the pattern against the command's output, or raise wait.timeout_ms."
-
-
-@dataclass(frozen=True)
-class TimedOutWait:
-    """A ``wait`` that timed out: how long it waited, for what (``pattern`` None: for the
-    prompt to come back), and in which scene."""
-
-    timeout_ms: int
-    pattern: str | None
-    scene: str | None
-
-    def error(self) -> RenderError:
-        """The error that reports it."""
-        where = f" in scene {self.scene!r}" if self.scene else ""
-        if self.pattern is None:
-            return RenderError(
-                f"timed out after {self.timeout_ms} ms{where} waiting for the prompt to come back",
-                hint="The command may still run (a server, a pager, a question for input): stop it "
-                "with `C-c`, send it to the background with its output redirected, or raise "
-                "wait.timeout_ms. Late output from a background job hides the prompt: redirect it "
-                "(`server > server.log &`).",
-                scene=self.scene,
-            )
-        return RenderError(
-            f"timed out after {self.timeout_ms} ms{where} waiting for the screen to match /{self.pattern}/",
-            hint=PATTERN_HINT,
-            scene=self.scene,
-        )
 
 
 def _take_terminal() -> None:
