@@ -32,15 +32,19 @@ scenes:
 """
 
 
+def _build_in_container(spec: Path, out: Path, mode: str, *flags: str) -> media.MediaInfo:
+    """Run `narratty build --runtime docker`, check it succeeded and probe the video."""
+    args = ["build", str(spec), "--runtime", "docker", "--workspace-mode", mode, *flags, "-o", str(out)]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    return media.probe(out)
+
+
 @pytest.mark.parametrize(("mode", "written"), [("rw", True), ("snapshot", False)])
 def test_container_build(tmp_path: Path, mode: str, written: bool) -> None:
     spec = tmp_path / "demo.narratty.yaml"
     spec.write_text(SPEC, encoding="utf-8")
-    out = tmp_path / "out" / "demo.mp4"
-    args = ["build", str(spec), "--runtime", "docker", "--workspace-mode", mode, "-o", str(out)]
-    result = CliRunner().invoke(app, args)
-    assert result.exit_code == 0, result.output
-    info = media.probe(out)
+    info = _build_in_container(spec, tmp_path / "out" / "demo.mp4", mode)
     assert info.has_video and info.has_audio
     # rw mounts the workspace itself; snapshot leaves it untouched.
     assert (tmp_path / "made-in-container").is_dir() is written
@@ -60,20 +64,13 @@ scenes:
 """
 
 
-def _build_in_container(spec: Path, out: Path, mode: str) -> None:
-    args = ["build", str(spec), "--runtime", "docker", "--workspace-mode", mode, "--yes", "-o", str(out)]
-    result = CliRunner().invoke(app, args)
-    assert result.exit_code == 0, result.output
-    assert media.probe(out).has_video
-
-
 def test_extra_mounts_artifacts_and_caches(tmp_path: Path) -> None:
     (tmp_path / "shared").mkdir()
     (tmp_path / "shared" / "hello.txt").write_text("from the host\n", encoding="utf-8")
     spec = tmp_path / "demo.narratty.yaml"
     spec.write_text(FEATURES.format(mode="snapshot"), encoding="utf-8")
     out = tmp_path / "out" / "demo.mp4"
-    _build_in_container(spec, out, "snapshot")
+    assert _build_in_container(spec, out, "snapshot", "--yes").has_video
     copied = out.parent / "demo.artifacts"
     assert (copied / "out" / "result.txt").read_text() == "from the host\n", "artifacts are copied out"
     assert not (tmp_path / "out" / "result.txt").exists(), "the snapshot keeps the checkout clean"
@@ -87,5 +84,5 @@ def test_read_only_workspace_is_enforced(tmp_path: Path) -> None:
         f"    actions: [{{run: '{run}'}}]\n",
         encoding="utf-8",
     )
-    _build_in_container(spec, tmp_path / "out" / "demo.mp4", "ro")
+    assert _build_in_container(spec, tmp_path / "out" / "demo.mp4", "ro", "--yes").has_video
     assert not (tmp_path / "nope").exists()

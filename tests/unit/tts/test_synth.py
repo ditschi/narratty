@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +33,16 @@ scenes:
 """
 
 
+@dataclass
+class ToneEngine:
+    """The fake engine's state: whether it and its voice are there, and what it was asked to do."""
+
+    available: bool = True
+    installed: bool = True
+    spoken: list[str] = field(default_factory=list)
+    installs: list[str] = field(default_factory=list)
+
+
 class ToneProvider:
     """A provider whose 'speech' is a tone lasting 100 ms per word."""
 
@@ -39,29 +50,36 @@ class ToneProvider:
     concurrency = 1
 
     def __init__(self, *, available: bool = True, installed: bool = True) -> None:
-        self.available = available
-        self.installed = installed
-        self.spoken: list[str] = []
-        self.installs: list[str] = []
+        self.engine = ToneEngine(available, installed)
+
+    @property
+    def spoken(self) -> list[str]:
+        """The texts synthesized so far."""
+        return self.engine.spoken
+
+    @property
+    def installs(self) -> list[str]:
+        """The voices installed so far."""
+        return self.engine.installs
 
     def unavailable_reason(self) -> str | None:
-        return None if self.available else "tone engine missing"
+        return None if self.engine.available else "tone engine missing"
 
     def voices(self) -> list[VoiceInfo]:
-        return [VoiceInfo(self.name, "af_heart", "tone", "en", self.installed)]
+        return [VoiceInfo(self.name, "af_heart", "tone", "en", self.engine.installed)]
 
     def is_installed(self, voice: str) -> bool:
-        return self.installed
+        return self.engine.installed
 
     def install(self, voice: str, *, show_progress: bool = True) -> None:
-        self.installs.append(voice)
-        self.installed = True
+        self.engine.installs.append(voice)
+        self.engine.installed = True
 
     def model_version(self, voice: str) -> str:
         return "tone 1"
 
     def synthesize(self, text: str, voice: str, out: Path, options: Mapping[str, Any]) -> None:
-        self.spoken.append(text)
+        self.engine.spoken.append(text)
         write_tone(out, 100 * len(text.split()))
 
 

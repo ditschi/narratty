@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -226,6 +227,19 @@ def test_draft_build_burns_in_the_narration(tmp_path: Path, monkeypatch: pytest.
     assert "Hello there." in fake.srt
 
 
+def _scene_cache_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fps: float) -> tuple[Plan, FakeMedia]:
+    """A planned two-scene build with media faked and the scene cache under ``tmp_path``."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    planned = _plan(workspace)
+    monkeypatch.setenv("NARRATTY_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr("narratty.build.plan", lambda *args, **kwargs: planned)
+    monkeypatch.setattr("narratty.build.build_track", lambda placements, *_: placements)
+    fake = FakeMedia(monkeypatch, 3000)
+    monkeypatch.setattr(media, "probe", lambda path: media.MediaInfo(3000, True, True, fps))
+    return planned, fake
+
+
 def test_build_scene_cache_reuses_prefix_and_invalidates_changed_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -234,14 +248,7 @@ def test_build_scene_cache_reuses_prefix_and_invalidates_changed_input(
     from narratty.build import WorkspaceOptions, build
     from narratty.render.timelapse import Layout
 
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    planned = _plan(workspace)
-    monkeypatch.setenv("NARRATTY_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr("narratty.build.plan", lambda *args, **kwargs: planned)
-    monkeypatch.setattr("narratty.build.build_track", lambda placements, *_: placements)
-    fake = FakeMedia(monkeypatch, 3000)
-    monkeypatch.setattr(media, "probe", lambda path: media.MediaInfo(3000, True, True, 29.97))
+    planned, fake = _scene_cache_build(tmp_path, monkeypatch, 29.97)
     calls: list[dict[str, Any]] = []
 
     def render(plan: Plan, video: Path, site: RecordingSite, options: RenderOptions) -> Layout:
@@ -273,6 +280,7 @@ def test_build_scene_cache_reuses_prefix_and_invalidates_changed_input(
     planned = replace(
         planned, spec=planned.spec.model_copy(update={"scenes": [changed, planned.spec.scenes[1]]})
     )
+    monkeypatch.setattr("narratty.build.plan", lambda *args, **kwargs: planned)
     build(planned.spec_path, options=options)
     assert calls[3]["cached_prefix"] is None
     assert fake.mux_kwargs["burn"] is False
@@ -285,14 +293,7 @@ def test_build_survives_a_scene_cache_it_cannot_write(
     from narratty.render.scene_cache import SceneCache
     from narratty.render.timelapse import Layout
 
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    planned = _plan(workspace)
-    monkeypatch.setenv("NARRATTY_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr("narratty.build.plan", lambda *args, **kwargs: planned)
-    monkeypatch.setattr("narratty.build.build_track", lambda placements, *_: placements)
-    FakeMedia(monkeypatch, 3000)
-    monkeypatch.setattr(media, "probe", lambda path: media.MediaInfo(3000, True, True, 30))
+    planned, _ = _scene_cache_build(tmp_path, monkeypatch, 30)
 
     def render(plan: Plan, video: Path, *args: Any, **kwargs: Any) -> Layout:
         video.write_bytes(b"video")
@@ -347,22 +348,31 @@ def test_subtitle_files_show_the_spec_text(tmp_path: Path, monkeypatch: pytest.M
     assert (tmp_path / "demo.draft.srt").is_file()
 
 
-@pytest.mark.parametrize(("spec_mode", "override", "draft", "expected"), [
-    ("none", None, False, "none"),
-    ("track", None, False, "track"),
-    ("track", None, True, "burn"),
-    ("track", "files", True, "files"),
+@dataclass(frozen=True)
+class SubtitleCase:
+    """The spec's subtitle mode, the --subtitles override and draft mode."""
+
+    spec_mode: str
+    override: str | None
+    draft: bool
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    (SubtitleCase("none", None, False), "none"),
+    (SubtitleCase("track", None, False), "track"),
+    (SubtitleCase("track", None, True), "burn"),
+    (SubtitleCase("track", "files", True), "files"),
 ])  # fmt: skip
-def test_subtitle_mode(
-    spec_mode: str, override: str | None, draft: bool, expected: str, tmp_path: Path
-) -> None:
+def test_subtitle_mode(case: SubtitleCase, expected: str, tmp_path: Path) -> None:
     from dataclasses import replace
 
     from narratty.build import subtitle_mode
 
     planned = _plan(tmp_path)
-    planned = replace(planned, spec=planned.spec.model_copy(update={"subtitles": spec_mode}), draft=draft)
-    assert subtitle_mode(planned, override) == expected
+    planned = replace(
+        planned, spec=planned.spec.model_copy(update={"subtitles": case.spec_mode}), draft=case.draft
+    )
+    assert subtitle_mode(planned, case.override) == expected
 
 
 def test_narrations_use_the_clip_lengths(tmp_path: Path) -> None:

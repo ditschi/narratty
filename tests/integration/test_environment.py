@@ -6,6 +6,8 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -136,28 +138,41 @@ def test_compose_service(tmp_path: Path) -> None:
     assert left.stdout.strip() == "", "the project is removed"
 
 
-def test_running_container(tmp_path: Path) -> None:
-    name = f"narratty-test-{os.getpid()}"
+@contextmanager
+def _running_container(name: str, tmp_path: Path) -> Iterator[None]:
+    """A detached container ``name`` with ``tmp_path`` mounted at /src, removed afterwards."""
     subprocess.run(
         ["docker", "run", "--detach", "--name", name, "--volume", f"{tmp_path}:/src", "--workdir", "/src",
          IMAGE, "sleep", "infinity"],
         check=True, capture_output=True,
     )  # fmt: skip
     try:
-        spec = tmp_path / "demo.narratty.yaml"
-        spec.write_text(
-            "workspace: {mode: rw}\n"
-            + SPEC.replace(f'{{image: "{IMAGE}"}}', f"{{container: {name}, user: image}}"),
-            encoding="utf-8",
-        )
+        yield
+    finally:
+        subprocess.run(["docker", "rm", "--force", name], check=False, capture_output=True)
+
+
+def _container_spec(tmp_path: Path, spec_text: str, name: str) -> Path:
+    """Write ``spec_text`` with its image environment swapped for the running container ``name``."""
+    spec = tmp_path / "demo.narratty.yaml"
+    spec.write_text(
+        "workspace: {mode: rw}\n"
+        + spec_text.replace(f'{{image: "{IMAGE}"}}', f"{{container: {name}, user: image}}"),
+        encoding="utf-8",
+    )
+    return spec
+
+
+def test_running_container(tmp_path: Path) -> None:
+    name = f"narratty-test-{os.getpid()}"
+    with _running_container(name, tmp_path):
+        spec = _container_spec(tmp_path, SPEC, name)
         assert "in-42" in _cast_output(spec)
         assert (tmp_path / "made-in-env").is_file()
         running = subprocess.run(
             ["docker", "inspect", "--format", "{{.State.Running}}", name], capture_output=True, text=True
         )
         assert running.stdout.strip() == "true", "narratty leaves the container running"
-    finally:
-        subprocess.run(["docker", "rm", "--force", name], check=False, capture_output=True)
 
 
 def test_env_up_is_reused_until_down(tmp_path: Path) -> None:
@@ -235,21 +250,7 @@ def test_editor_layout_in_a_running_container_needs_its_tools_there(tmp_path: Pa
     from narratty.errors import RenderError
 
     name = f"narratty-test-editor-{os.getpid()}"
-    subprocess.run(
-        ["docker", "run", "--detach", "--name", name, "--volume", f"{tmp_path}:/src", "--workdir", "/src",
-         IMAGE, "sleep", "infinity"],
-        check=True, capture_output=True,
-    )  # fmt: skip
-    try:
-        spec = tmp_path / "demo.narratty.yaml"
-        spec.write_text(
-            "workspace: {mode: rw}\n"
-            + EDITOR_SPEC.replace("      - diff\n", "").replace(
-                f'{{image: "{IMAGE}"}}', f"{{container: {name}, user: image}}"
-            ),
-            encoding="utf-8",
-        )
+    with _running_container(name, tmp_path):
+        spec = _container_spec(tmp_path, EDITOR_SPEC.replace("      - diff\n", ""), name)
         with pytest.raises(RenderError, match="the editor layout needs tmux in the project environment"):
             build_cast(spec, options=IN_RW, sandbox=SandboxRequest(assume_yes=True))
-    finally:
-        subprocess.run(["docker", "rm", "--force", name], check=False, capture_output=True)
