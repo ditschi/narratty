@@ -129,45 +129,85 @@ def snapshot(source: Path, dest: Path, *, include_uncommitted: bool = True) -> P
     return clone / source.relative_to(root)
 
 
+@dataclass(frozen=True)
+class WorkspaceRules:
+    """How to treat the source: what a snapshot copies, whether ``rw`` may be dirty, what is kept.
+
+    ``in_container``: the demo runs in a container, which enforces ``ro``.
+    """
+
+    include_uncommitted: bool = True
+    allow_dirty: bool = False
+    keep: bool = False
+    in_container: bool = False
+
+
+DEFAULT_RULES = WorkspaceRules()
+
+
 @contextmanager
 def prepare_workspace(
     source: Path,
     mode: str,
     *,
     scratch: Path,
-    include_uncommitted: bool = True,
-    allow_dirty: bool = False,
-    keep: bool = False,
-    in_container: bool = False,
+    rules: WorkspaceRules = DEFAULT_RULES,
     log: Log | None = None,
 ) -> Iterator[PreparedWorkspace]:
-    """Yield the workspace for ``mode``; a snapshot is removed afterwards unless ``keep``."""
+    """Yield the workspace for ``mode``; a snapshot is removed afterwards unless ``rules.keep``."""
     say = log or (lambda _message: None)
     source = source.resolve()
     if not source.is_dir():
         raise UsageError(f"workspace {source} does not exist", hint="Check `workspace.source` in the spec.")
-    if mode == "rw" and not allow_dirty:
-        root = git_root(source)
-        if root is not None and dirty_files(root):
-            raise UsageError(
-                f"{root} has uncommitted changes and workspace.mode is rw",
-                hint="Commit or stash them, pass --allow-dirty, or use --workspace-mode snapshot.",
-            )
-    if mode == "ro" and not in_container:
-        say("workspace.mode ro is only enforced in a container; running natively in place")
+    _check_mode(source, mode, rules, say)
     if mode != "snapshot":
         yield PreparedWorkspace(source, mode, source)
-        if mode == "rw" and (root := git_root(source)) is not None and (changed := dirty_files(root)):
-            say(f"the demo changed {len(changed)} files in {root}: {', '.join(changed[:10])}")
+        if mode == "rw":
+            _report_changes(source, say)
         return
+    with _snapshot_workspace(source, scratch, rules, say) as workspace:
+        yield workspace
+
+
+def _check_mode(source: Path, mode: str, rules: WorkspaceRules, say: Log) -> None:
+    """Refuse a dirty tree for ``rw``; say that ``ro`` is not enforced natively."""
+    if mode == "rw" and not rules.allow_dirty:
+        _refuse_dirty(source)
+    if mode == "ro" and not rules.in_container:
+        say("workspace.mode ro is only enforced in a container; running natively in place")
+
+
+def _refuse_dirty(source: Path) -> None:
+    root = git_root(source)
+    if root is not None and dirty_files(root):
+        raise UsageError(
+            f"{root} has uncommitted changes and workspace.mode is rw",
+            hint="Commit or stash them, pass --allow-dirty, or use --workspace-mode snapshot.",
+        )
+
+
+def _report_changes(source: Path, say: Log) -> None:
+    """Say which files a demo in the real directory changed."""
+    root = git_root(source)
+    if root is None:
+        return
+    if changed := dirty_files(root):
+        say(f"the demo changed {len(changed)} files in {root}: {', '.join(changed[:10])}")
+
+
+@contextmanager
+def _snapshot_workspace(
+    source: Path, scratch: Path, rules: WorkspaceRules, say: Log
+) -> Iterator[PreparedWorkspace]:
+    """A snapshot of ``source`` under ``scratch``, removed afterwards unless ``rules.keep``."""
     root = scratch / f"{source.name}-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     root.mkdir(parents=True)
     say(f"snapshotting {source}")
     try:
-        path = snapshot(source, root, include_uncommitted=include_uncommitted)
-        yield PreparedWorkspace(path, mode, source, root)
+        path = snapshot(source, root, include_uncommitted=rules.include_uncommitted)
+        yield PreparedWorkspace(path, "snapshot", source, root)
     finally:
-        if keep:
+        if rules.keep:
             say(f"kept the workspace snapshot at {root}")
         else:
             shutil.rmtree(root, ignore_errors=True)

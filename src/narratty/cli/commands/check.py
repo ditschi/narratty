@@ -50,24 +50,21 @@ def check_command(
     """Run the commands as the video would, without recording it, and check their exit
     codes and output (expect_output, the output shown in Markdown console blocks)."""
     from narratty.build import check
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.environment import EnvironmentOptions
     from narratty.ui.console import err
 
     _ = offline  # no narration is synthesized; accepted like the other commands that run the demo
     env = EnvironmentOptions(no_env, env_image, keep_env, rebuild_env)
     request = sandbox_request(workspace_mode, keep_workspace, allow_dirty, network, allow_host, yes, env)
-    code = delegate(
-        "check",
-        spec,
-        runtime=runtime,
-        image=image,
+    options = DelegateOptions(
         work_dir=work_dir,
         extra_args=["--ignore-exit"] if ignore_exit else [],
         sandbox=request,
         ignore_exit=ignore_exit,
         voice=False,
     )
+    code = delegate("check", spec, runtime=runtime, image=image, options=options)
     if code is not None:
         raise typer.Exit(code)
 

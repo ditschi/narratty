@@ -59,7 +59,7 @@ def render_command(
         work_directory,
         workspace_for,
     )
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.end_card import container_flag
     from narratty.environment import EnvironmentOptions
     from narratty.paths import host_path
@@ -68,16 +68,13 @@ def render_command(
     video = (output or default_output(spec, ".silent.mp4")).resolve()
     env = EnvironmentOptions(no_env, env_image, keep_env, rebuild_env)
     request = sandbox_request(workspace_mode, keep_workspace, allow_dirty, network, allow_host, yes, env)
-    code = delegate(
-        "render",
-        spec,
-        runtime=runtime,
-        image=image,
+    options = DelegateOptions(
         output=video,
         extra_args=[container_flag(spec, end_card), *(["--ignore-exit"] if ignore_exit else [])],
         sandbox=request,
         ignore_exit=ignore_exit,
     )
+    code = delegate("render", spec, runtime=runtime, image=image, options=options)
     if code is not None:
         raise typer.Exit(code)
     with err.status("synthesizing narration"):

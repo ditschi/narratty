@@ -34,15 +34,14 @@ def plan_command(
         return
 
     from narratty.build import plan
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.end_card import container_flag
     from narratty.ui.console import err, out
 
     # A draft only estimates narration lengths: no TTS, nothing the container is needed for.
     if not draft:
-        code = delegate(
-            "plan", spec, runtime=runtime, image=image, extra_args=[container_flag(spec, end_card)]
-        )
+        options = DelegateOptions(extra_args=[container_flag(spec, end_card)])
+        code = delegate("plan", spec, runtime=runtime, image=image, options=options)
         if code is not None:
             raise typer.Exit(code)
     with err.status("estimating narration" if draft else "synthesizing narration"):

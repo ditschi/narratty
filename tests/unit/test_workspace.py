@@ -8,7 +8,14 @@ from pathlib import Path
 import pytest
 
 from narratty.errors import UsageError
-from narratty.workspace import dirty_files, export_artifacts, git_root, prepare_workspace, snapshot
+from narratty.workspace import (
+    WorkspaceRules,
+    dirty_files,
+    export_artifacts,
+    git_root,
+    prepare_workspace,
+    snapshot,
+)
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -83,7 +90,7 @@ def test_snapshot_is_removed_unless_kept(repo: Path, tmp_path: Path) -> None:
         snapshot_root = workspace.snapshot_root
     assert snapshot_root is not None and not snapshot_root.exists()
     assert not (repo / "built.txt").exists(), "the source is untouched"
-    with prepare_workspace(repo, "snapshot", scratch=scratch, keep=True) as workspace:
+    with prepare_workspace(repo, "snapshot", scratch=scratch, rules=WorkspaceRules(keep=True)) as workspace:
         kept = workspace.snapshot_root
     assert kept is not None and kept.exists()
 
@@ -96,7 +103,9 @@ def test_rw_refuses_a_dirty_tree(repo: Path, tmp_path: Path) -> None:
     ):
         pass
     messages: list[str] = []
-    with prepare_workspace(repo, "rw", scratch=tmp_path, allow_dirty=True, log=messages.append) as workspace:
+    with prepare_workspace(
+        repo, "rw", scratch=tmp_path, rules=WorkspaceRules(allow_dirty=True), log=messages.append
+    ) as workspace:
         assert workspace.path == repo.resolve()
     assert messages == [f"the demo changed 1 files in {repo.resolve()}: app/main.py"]
 

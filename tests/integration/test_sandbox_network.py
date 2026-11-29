@@ -11,6 +11,7 @@ from collections.abc import Iterator
 
 import pytest
 
+from narratty.environment import EngineClient
 from narratty.sandbox import allowlist_network
 
 pytestmark = [
@@ -86,7 +87,9 @@ def _probe(network: str, host: str, port: int) -> str:
 def test_allowlisted_host_is_reachable_and_nothing_else(upstream: tuple[str, int]) -> None:
     gateway, port = upstream
     image = os.environ["NARRATTY_IMAGE"]
-    with allowlist_network("docker", image, [f"upstream.test:{port}"], resolver=lambda _host: gateway) as net:
+    with allowlist_network(
+        EngineClient("docker"), image, [f"upstream.test:{port}"], resolver=lambda _host: gateway
+    ) as net:
         assert _probe(net, "upstream.test", port) == "PONG"
         assert _probe(net, gateway, port).startswith("blocked"), "direct access bypassing the allowlist"
         assert _probe(net, "example.com", 443).startswith("blocked")

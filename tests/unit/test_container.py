@@ -9,9 +9,18 @@ import pytest
 
 from narratty import container
 from narratty.build import WorkspaceOptions
-from narratty.container import ContainerSpec, Mount, SandboxRequest, delegate, image_ref, run_argv
+from narratty.container import (
+    ContainerSpec,
+    DelegateOptions,
+    Mount,
+    SandboxRequest,
+    delegate,
+    image_ref,
+    run_argv,
+)
 from narratty.container import ensure_image as real_ensure_image
 from narratty.container import warn_image_version as real_warn_image_version
+from narratty.env_provide import Provision
 from narratty.errors import MissingDependencyError
 from narratty.runtime import Runtime
 
@@ -119,10 +128,12 @@ def test_delegate_mounts_and_arguments(tmp_path: Path, monkeypatch: pytest.Monke
         spec,
         runtime=Runtime.DOCKER,
         image="img:test",
-        output=tmp_path / "videos" / "demo.mp4",
-        work_dir=tmp_path / "keep",
-        extra_args=["--max-drift", "0.1"],
-        sandbox=SandboxRequest(WorkspaceOptions(mode="rw")),
+        options=DelegateOptions(
+            output=tmp_path / "videos" / "demo.mp4",
+            work_dir=tmp_path / "keep",
+            extra_args=["--max-drift", "0.1"],
+            sandbox=SandboxRequest(WorkspaceOptions(mode="rw")),
+        ),
         runner=runner,
     )
     assert code == 7
@@ -160,9 +171,11 @@ def test_scene_cache_container_has_stable_hostname_and_relative_exclusions(
         spec,
         runtime=Runtime.DOCKER,
         image="img:test",
-        output=spec.with_suffix(".mp4"),
-        extra_args=["--scene-cache"],
-        sandbox=SandboxRequest(WorkspaceOptions(mode="rw")),
+        options=DelegateOptions(
+            output=spec.with_suffix(".mp4"),
+            extra_args=["--scene-cache"],
+            sandbox=SandboxRequest(WorkspaceOptions(mode="rw")),
+        ),
         runner=lambda argv: calls.append(list(argv)) or 0,
     )
     argv = calls[0]
@@ -179,7 +192,12 @@ def test_draft_fetches_no_voice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr("narratty.tts.piper.PiperProvider.install", lambda *a, **k: pytest.fail("fetched"))
     spec = _write_spec(tmp_path)
     code = delegate(
-        "plan", spec, runtime=Runtime.DOCKER, image="img:test", extra_args=["--draft"], runner=lambda argv: 0
+        "plan",
+        spec,
+        runtime=Runtime.DOCKER,
+        image="img:test",
+        options=DelegateOptions(extra_args=["--draft"]),
+        runner=lambda argv: 0,
     )
     assert code == 0
 
@@ -204,7 +222,7 @@ def test_markdown_specs_are_mounted_expanded(tmp_path: Path, monkeypatch: pytest
         spec,
         runtime=Runtime.DOCKER,
         image="img:test",
-        extra_args=["--draft"],
+        options=DelegateOptions(extra_args=["--draft"]),
         runner=lambda argv: calls.append(list(argv)) or texts.append(_mounted_spec(argv)[0].read_text()) or 0,
     )
     host, target = _mounted_spec(calls[0])
@@ -214,9 +232,16 @@ def test_markdown_specs_are_mounted_expanded(tmp_path: Path, monkeypatch: pytest
     assert not host.exists(), "the compiled copy (with hidden commands) is removed after the run"
 
     calls.clear()
-    monkeypatch.setattr(container, "_ensure_voice", lambda provider, voice: None)
+    monkeypatch.setattr(container, "_ensure_voice", lambda tts: None)
     sandbox = SandboxRequest(WorkspaceOptions(mode="rw"))
-    delegate("render", spec, runtime=Runtime.DOCKER, image="img:test", sandbox=sandbox, runner=calls.append)
+    delegate(
+        "render",
+        spec,
+        runtime=Runtime.DOCKER,
+        image="img:test",
+        options=DelegateOptions(sandbox=sandbox),
+        runner=calls.append,
+    )
     volumes = {calls[0][i + 1] for i, arg in enumerate(calls[0]) if arg == "--volume"}
     assert f"{tmp_path}:/work" in volumes, "the workspace is relative to the spec, not its compiled copy"
 
@@ -236,7 +261,14 @@ def test_a_doc_is_mounted_as_its_compiled_spec(tmp_path: Path, monkeypatch: pyte
         modes.append(host.stat().st_mode & 0o777)
         return 0
 
-    delegate("check", doc, runtime=Runtime.DOCKER, image="img:test", voice=False, runner=runner)
+    delegate(
+        "check",
+        doc,
+        runtime=Runtime.DOCKER,
+        image="img:test",
+        options=DelegateOptions(voice=False),
+        runner=runner,
+    )
     argv = calls[0]
     assert _mounted_spec(argv)[1] == "/spec/guide.narratty.yaml", (
         "inside, the compiled YAML is read as a spec"
@@ -274,7 +306,16 @@ def _volumes(argv: list[str]) -> list[str]:
 def test_snapshot_is_mounted_and_removed(tmp_path: Path, docker_calls: list[list[str]]) -> None:
     spec = _write_spec(tmp_path)
     (tmp_path / "file.txt").write_text("x", encoding="utf-8")
-    assert delegate("render", spec, runtime=Runtime.DOCKER, image="img", sandbox=SandboxRequest()) == 0
+    assert (
+        delegate(
+            "render",
+            spec,
+            runtime=Runtime.DOCKER,
+            image="img",
+            options=DelegateOptions(sandbox=SandboxRequest()),
+        )
+        == 0
+    )
     argv = docker_calls[0]
     work = next(v for v in _volumes(argv) if v.endswith(":/work")).removesuffix(":/work")
     assert "/cache/workspaces/" in work
@@ -286,7 +327,11 @@ def test_snapshot_is_mounted_and_removed(tmp_path: Path, docker_calls: list[list
 def test_ro_mode_mounts_read_only(tmp_path: Path, docker_calls: list[list[str]]) -> None:
     spec = _write_spec(tmp_path)
     delegate(
-        "render", spec, runtime=Runtime.DOCKER, image="img", sandbox=SandboxRequest(WorkspaceOptions("ro"))
+        "render",
+        spec,
+        runtime=Runtime.DOCKER,
+        image="img",
+        options=DelegateOptions(sandbox=SandboxRequest(WorkspaceOptions("ro"))),
     )
     assert f"{tmp_path}:/work:ro" in _volumes(docker_calls[0])
 
@@ -301,13 +346,19 @@ def test_full_network_needs_consent(tmp_path: Path, docker_calls: list[list[str]
 
     spec = _write_spec(tmp_path)
     with pytest.raises(UsageError, match="full network access"):
-        delegate("render", spec, runtime=Runtime.DOCKER, image="img", sandbox=SandboxRequest(network="full"))
+        delegate(
+            "render",
+            spec,
+            runtime=Runtime.DOCKER,
+            image="img",
+            options=DelegateOptions(sandbox=SandboxRequest(network="full")),
+        )
     delegate(
         "render",
         spec,
         runtime=Runtime.DOCKER,
         image="img",
-        sandbox=SandboxRequest(network="full", assume_yes=True),
+        options=DelegateOptions(sandbox=SandboxRequest(network="full", assume_yes=True)),
     )
     argv = docker_calls[-1]
     assert argv[argv.index("--network") + 1] == "bridge"
@@ -334,7 +385,7 @@ def test_engine_socket_and_host_paths(
         spec,
         runtime=Runtime.DOCKER,
         image="img",
-        sandbox=SandboxRequest(WorkspaceOptions("rw"), assume_yes=True),
+        options=DelegateOptions(sandbox=SandboxRequest(WorkspaceOptions("rw"), assume_yes=True)),
     )
     argv = docker_calls[-1]
     assert "/run/d.sock:/run/docker.sock" in _volumes(argv)
@@ -377,9 +428,20 @@ def test_environment_runs_the_demo_elsewhere(
     from narratty.bridge import BRIDGE_ENV
 
     spec = _write_env_spec(tmp_path)
-    assert delegate("render", spec, runtime=Runtime.DOCKER, image="img", sandbox=SandboxRequest()) == 0
-    assert provided[0]["with_agent"] is True
-    assert provided[0]["narratty_image"] == "img"
+    assert (
+        delegate(
+            "render",
+            spec,
+            runtime=Runtime.DOCKER,
+            image="img",
+            options=DelegateOptions(sandbox=SandboxRequest()),
+        )
+        == 0
+    )
+    provision = provided[0]["provision"]
+    assert isinstance(provision, Provision)
+    assert provision.with_agent is True
+    assert provision.narratty_image == "img"
     argv = docker_calls[0]
     assert "narratty-env-1-run:/run/narratty" in _volumes(argv)
     bridge = next(arg for arg in argv if arg.startswith(f"{BRIDGE_ENV}="))
@@ -399,7 +461,16 @@ def test_a_kept_environment_is_reused(
     kept = Session("docker", "dev", socket="@narratty-x")
     monkeypatch.setattr("narratty.environment.running", lambda engine, spec_path: (kept, tmp_path))
     spec = _write_env_spec(tmp_path)
-    assert delegate("render", spec, runtime=Runtime.DOCKER, image="img", sandbox=SandboxRequest()) == 0
+    assert (
+        delegate(
+            "render",
+            spec,
+            runtime=Runtime.DOCKER,
+            image="img",
+            options=DelegateOptions(sandbox=SandboxRequest()),
+        )
+        == 0
+    )
     assert provided == []
     argv = docker_calls[0]
     assert argv[argv.index("--network") + 1] == "container:dev"
@@ -413,7 +484,7 @@ def test_no_env_runs_the_demo_in_the_narratty_image(
 
     spec = _write_env_spec(tmp_path)
     request = SandboxRequest(environment=EnvironmentOptions(disabled=True))
-    delegate("render", spec, runtime=Runtime.DOCKER, image="img", sandbox=request)
+    delegate("render", spec, runtime=Runtime.DOCKER, image="img", options=DelegateOptions(sandbox=request))
     assert provided == []
     assert "TZ=UTC" in docker_calls[0]
 
@@ -428,7 +499,11 @@ def test_policy_can_forbid_environments(
     (config / "config.toml").write_text("[sandbox]\nallow_environment = []\n", encoding="utf-8")
     with pytest.raises(UsageError, match="does not allow"):
         delegate(
-            "render", _write_env_spec(tmp_path), runtime=Runtime.DOCKER, image="img", sandbox=SandboxRequest()
+            "render",
+            _write_env_spec(tmp_path),
+            runtime=Runtime.DOCKER,
+            image="img",
+            options=DelegateOptions(sandbox=SandboxRequest()),
         )
     assert docker_calls == []
 
@@ -457,13 +532,23 @@ def test_the_host_checks_exit_codes_logged_in_the_environment(
         encoding="utf-8",
     )
     with pytest.raises(CommandError, match="`make all` exited with 2"):
-        delegate("render", spec, runtime=Runtime.DOCKER, image="img", sandbox=SandboxRequest())
+        delegate(
+            "render",
+            spec,
+            runtime=Runtime.DOCKER,
+            image="img",
+            options=DelegateOptions(sandbox=SandboxRequest()),
+        )
     [(argv, remote)] = read
     assert argv[:2] == ["docker", "exec"] and argv[-1] == "narratty-env-1"
     assert f"{REMOTE_EXIT_LOG_ENV}={remote}" in docker_calls[0], "the recorder logs to the same file"
     assert (
         delegate(
-            "render", spec, runtime=Runtime.DOCKER, image="img", sandbox=SandboxRequest(), ignore_exit=True
+            "render",
+            spec,
+            runtime=Runtime.DOCKER,
+            image="img",
+            options=DelegateOptions(sandbox=SandboxRequest(), ignore_exit=True),
         )
         == 0
     )
@@ -522,8 +607,14 @@ def test_output_paths_are_shown_as_the_host_sees_them(
     monkeypatch.setattr(container, "_ensure_voice", lambda *args: None)
     spec = _write_spec(tmp_path)
     calls: list[list[str]] = []
-    delegate("tts", spec, runtime=Runtime.DOCKER, image="img:test", output=tmp_path / "o" / "v.mp4",
-             runner=lambda argv: calls.append(list(argv)) or 0)  # fmt: skip
+    delegate(
+        "tts",
+        spec,
+        runtime=Runtime.DOCKER,
+        image="img:test",
+        options=DelegateOptions(output=tmp_path / "o" / "v.mp4"),
+        runner=lambda argv: calls.append(list(argv)) or 0,
+    )
     assert f"{HOST_OUTPUT_ENV}={tmp_path / 'o'}" in calls[0]
 
     monkeypatch.setenv(HOST_OUTPUT_ENV, "/home/me/videos")

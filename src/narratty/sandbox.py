@@ -13,16 +13,19 @@ import hashlib
 import json
 import os
 import socket
-import subprocess
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from narratty.config import config_dir, config_file, config_section
-from narratty.errors import NarrattyError, UsageError
-from narratty.spec.model import Sandbox
+from narratty.errors import UsageError
+from narratty.spec.model import Mount, Sandbox
+
+if TYPE_CHECKING:
+    from narratty.environment import EngineClient
 
 NETWORK_LEVELS = ("none", "allowlist", "full")
 CONTAINER_HOME = "/home/narratty"
@@ -83,24 +86,43 @@ def apply_overrides(
 
 def check_policy(sandbox: Sandbox, policy: Policy) -> None:
     """Fail when the sandbox asks for more than the user's policy allows."""
-    problems: list[str] = []
-    if NETWORK_LEVELS.index(sandbox.network) > NETWORK_LEVELS.index(policy.max_network):
-        problems.append(f"network: {sandbox.network} (your policy allows up to {policy.max_network})")
-    if policy.allow_env is not None:
-        denied = sorted(set(sandbox.env_passthrough) - set(policy.allow_env))
-        if denied:
-            problems.append(f"env_passthrough {', '.join(denied)} (not in your policy's allow_env)")
-    if sandbox.extra_mounts and not policy.allow_mounts:
-        problems.append("extra_mounts (your policy sets allow_mounts = false)")
-    if sandbox.ssh_agent and not policy.allow_ssh_agent:
-        problems.append("ssh_agent (your policy sets allow_ssh_agent = false)")
-    if sandbox.docker and not policy.allow_docker:
-        problems.append("docker (your policy sets allow_docker = false)")
+    problems = [
+        *_network_problems(sandbox, policy),
+        *_env_problems(sandbox, policy),
+        *_switch_problems(sandbox, policy),
+    ]
     if problems:
         raise UsageError(
             "the spec's sandbox needs more than your policy allows: " + "; ".join(problems),
             hint=f"Adjust the spec, or the [sandbox] section of {config_dir() / 'config.toml'}.",
         )
+
+
+def _network_problems(sandbox: Sandbox, policy: Policy) -> list[str]:
+    if NETWORK_LEVELS.index(sandbox.network) <= NETWORK_LEVELS.index(policy.max_network):
+        return []
+    return [f"network: {sandbox.network} (your policy allows up to {policy.max_network})"]
+
+
+def _env_problems(sandbox: Sandbox, policy: Policy) -> list[str]:
+    if policy.allow_env is None:
+        return []
+    denied = sorted(set(sandbox.env_passthrough) - set(policy.allow_env))
+    return [f"env_passthrough {', '.join(denied)} (not in your policy's allow_env)"] if denied else []
+
+
+def _switch_problems(sandbox: Sandbox, policy: Policy) -> list[str]:
+    """What the sandbox switches on although the policy switches it off."""
+    switches = (
+        ("extra_mounts", bool(sandbox.extra_mounts), policy.allow_mounts, "allow_mounts"),
+        ("ssh_agent", sandbox.ssh_agent, policy.allow_ssh_agent, "allow_ssh_agent"),
+        ("docker", sandbox.docker, policy.allow_docker, "allow_docker"),
+    )
+    return [
+        f"{key} (your policy sets {setting} = false)"
+        for key, wanted, allowed, setting in switches
+        if wanted and not allowed
+    ]
 
 
 def describe(sandbox: Sandbox) -> list[str]:
@@ -133,13 +155,36 @@ def approval_key(spec_path: Path, sandbox: Sandbox, extra: Sequence[str] = ()) -
 Confirm = Callable[[str], bool]
 
 
+@dataclass(frozen=True)
+class Approval:
+    """How the user approves: ``--yes``, or by answering ``confirm`` in a terminal."""
+
+    assume_yes: bool = False
+    interactive: bool = True
+    confirm: Confirm | None = None
+
+    def obtain(self, spec_path: Path, grants: Sequence[str]) -> None:
+        """Fail unless the user approves ``grants`` for ``spec_path``."""
+        if self.assume_yes:
+            return
+        if not self.interactive or self.confirm is None:
+            raise UsageError(
+                f"{spec_path} asks for: {'; '.join(grants)}",
+                hint="Run it once in a terminal to approve, or pass --yes (e.g. in CI).",
+            )
+        question = f"{spec_path.name} asks for:\n  - " + "\n  - ".join(grants) + "\nAllow this?"
+        if not self.confirm(question):
+            raise UsageError("sandbox permissions were not approved")
+
+
+ASK = Approval()
+
+
 def ensure_consent(
     spec_path: Path,
     sandbox: Sandbox,
     *,
-    assume_yes: bool = False,
-    interactive: bool = True,
-    confirm: Confirm | None = None,
+    approval: Approval = ASK,
     directory: Path | None = None,
     extra: Sequence[str] = (),
 ) -> None:
@@ -157,16 +202,7 @@ def ensure_consent(
     key = approval_key(spec_path, sandbox, extra)
     if key in approved:
         return
-    grants = [*describe(sandbox), *extra]
-    if not assume_yes:
-        if not interactive or confirm is None:
-            raise UsageError(
-                f"{spec_path} asks for: {'; '.join(grants)}",
-                hint="Run it once in a terminal to approve, or pass --yes (e.g. in CI).",
-            )
-        question = f"{spec_path.name} asks for:\n  - " + "\n  - ".join(grants) + "\nAllow this?"
-        if not confirm(question):
-            raise UsageError("sandbox permissions were not approved")
+    approval.obtain(spec_path, [*describe(sandbox), *extra])
     approved[key] = str(spec_path.resolve())
     store.parent.mkdir(parents=True, exist_ok=True)
     store.write_text(json.dumps(approved, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -182,8 +218,18 @@ class ContainerAccess:
     volumes: list[str] = field(default_factory=list)
 
 
-def _container_path(path: str, home: str = CONTAINER_HOME) -> str:
-    return home.rstrip("/") + path[1:] if path.startswith("~") else path
+@dataclass(frozen=True)
+class ContainerHome:
+    """``$HOME`` in the container: what ``~`` in container paths means."""
+
+    path: str = CONTAINER_HOME
+
+    def expand(self, path: str) -> str:
+        """``path`` with a leading ``~`` replaced by this home."""
+        return self.path.rstrip("/") + path[1:] if path.startswith("~") else path
+
+
+NARRATTY_HOME = ContainerHome()
 
 
 def container_access(
@@ -193,7 +239,7 @@ def container_access(
     caches: Mapping[str, str],
     cache_root: Path,
     environ: Mapping[str, str] | None = None,
-    home: str = CONTAINER_HOME,
+    home: ContainerHome = NARRATTY_HOME,
 ) -> ContainerAccess:
     """Flags for everything but the allowlist network (see :func:`allowlist_network`).
 
@@ -202,32 +248,37 @@ def container_access(
     environ = os.environ if environ is None else environ
     access = ContainerAccess(network="none" if sandbox.network == "none" else "bridge")
     access.env.update(sandbox.env)
-    for name in sandbox.env_passthrough:
-        if name in environ:
-            access.env[name] = environ[name]
-    for mount in sandbox.extra_mounts:
-        host = (spec_dir / Path(mount.host).expanduser()).resolve()
-        if not host.exists():
-            raise UsageError(f"extra mount {mount.host} does not exist", hint=f"Resolved to {host}.")
-        suffix = ":ro" if mount.mode == "ro" else ""
-        access.volumes.append(f"{host}:{_container_path(mount.container, home)}{suffix}")
+    access.env.update({name: environ[name] for name in sandbox.env_passthrough if name in environ})
+    access.volumes += [_extra_mount(mount, spec_dir, home) for mount in sandbox.extra_mounts]
     for name, path in sorted(caches.items()):
         host = cache_root / "build-caches" / name
         host.mkdir(parents=True, exist_ok=True)
-        access.volumes.append(f"{host}:{_container_path(path, home)}")
+        access.volumes.append(f"{host}:{home.expand(path)}")
     if sandbox.ssh_agent:
-        sock = environ.get("SSH_AUTH_SOCK")
-        if not sock:
-            raise UsageError(
-                "sandbox.ssh_agent is set but SSH_AUTH_SOCK is not", hint="Start an ssh-agent first."
-            )
-        access.volumes.append(f"{sock}:/run/ssh-agent.sock")
-        access.env["SSH_AUTH_SOCK"] = "/run/ssh-agent.sock"
+        _add_ssh_agent(access, environ)
     return access
 
 
+def _extra_mount(mount: Mount, spec_dir: Path, home: ContainerHome) -> str:
+    """``--volume`` value for one of ``sandbox.extra_mounts``."""
+    host = (spec_dir / Path(mount.host).expanduser()).resolve()
+    if not host.exists():
+        raise UsageError(f"extra mount {mount.host} does not exist", hint=f"Resolved to {host}.")
+    suffix = ":ro" if mount.mode == "ro" else ""
+    return f"{host}:{home.expand(mount.container)}{suffix}"
+
+
+def _add_ssh_agent(access: ContainerAccess, environ: Mapping[str, str]) -> None:
+    sock = environ.get("SSH_AUTH_SOCK")
+    if not sock:
+        raise UsageError(
+            "sandbox.ssh_agent is set but SSH_AUTH_SOCK is not", hint="Start an ssh-agent first."
+        )
+    access.volumes.append(f"{sock}:/run/ssh-agent.sock")
+    access.env["SSH_AUTH_SOCK"] = "/run/ssh-agent.sock"
+
+
 Resolver = Callable[[str], str]
-Engine = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
 def resolve_ipv4(host: str) -> str:
@@ -238,26 +289,13 @@ def resolve_ipv4(host: str) -> str:
         raise UsageError(f"cannot resolve allowed host {host}: {error}") from error
 
 
-def _engine(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(argv), capture_output=True, text=True, check=False)  # noqa: S603
-
-
-def _group_hosts(allow_hosts: Sequence[str]) -> dict[str, list[int]]:
-    hosts: dict[str, list[int]] = {}
-    for entry in allow_hosts:
-        host, _, port = entry.rpartition(":")
-        hosts.setdefault(host, []).append(int(port))
-    return hosts
-
-
 @contextmanager
 def allowlist_network(
-    engine: str,
+    client: EngineClient,
     image: str,
     allow_hosts: Sequence[str],
     *,
     resolver: Resolver = resolve_ipv4,
-    run: Engine = _engine,
 ) -> Iterator[str]:
     """An internal network where each allowed host name resolves to a forwarder.
 
@@ -265,52 +303,49 @@ def allowlist_network(
     and forwards its ports to the real host (resolved here, on the host). Yields the
     network name; everything is removed afterwards.
     """
+    engine = client.engine
     name = f"narratty-{uuid.uuid4().hex[:12]}"
     sidecars: list[str] = []
-
-    def check(result: subprocess.CompletedProcess[str], what: str) -> subprocess.CompletedProcess[str]:
-        if result.returncode != 0:
-            raise NarrattyError(f"{what} failed: {(result.stderr or result.stdout).strip()}")
-        return result
-
-    check(run([engine, "network", "create", "--internal", name]), "creating the sandbox network")
+    client.check([engine, "network", "create", "--internal", name], "creating the sandbox network")
     try:
-        for index, (host, ports) in enumerate(sorted(_group_hosts(allow_hosts).items())):
+        hosts: dict[str, list[int]] = {}
+        for entry in allow_hosts:
+            host, _, port = entry.rpartition(":")
+            hosts.setdefault(host, []).append(int(port))
+        for index, (host, ports) in enumerate(sorted(hosts.items())):
             address = resolver(host)
             sidecar = f"{name}-fwd{index}"
             rules = [f"{port}={address}:{port}" for port in sorted(set(ports))]
-            check(
-                run(
-                    [
-                        engine,
-                        "run",
-                        "--detach",
-                        "--rm",
-                        "--name",
-                        sidecar,
-                        "--cap-drop",
-                        "ALL",
-                        "--cap-add",
-                        "NET_BIND_SERVICE",
-                        "--security-opt",
-                        "no-new-privileges",
-                        "--read-only",
-                        "--user",
-                        "0",
-                        "--entrypoint",
-                        "python",
-                        image,
-                        "-m",
-                        "narratty.forward",
-                        *rules,
-                    ]
-                ),  # fmt: skip
+            client.check(
+                [
+                    engine,
+                    "run",
+                    "--detach",
+                    "--rm",
+                    "--name",
+                    sidecar,
+                    "--cap-drop",
+                    "ALL",
+                    "--cap-add",
+                    "NET_BIND_SERVICE",
+                    "--security-opt",
+                    "no-new-privileges",
+                    "--read-only",
+                    "--user",
+                    "0",
+                    "--entrypoint",
+                    "python",
+                    image,
+                    "-m",
+                    "narratty.forward",
+                    *rules,
+                ],  # fmt: skip
                 f"starting the forwarder for {host}",
             )
             sidecars.append(sidecar)
-            check(run([engine, "network", "connect", "--alias", host, name, sidecar]), f"attaching {host}")
+            client.check([engine, "network", "connect", "--alias", host, name, sidecar], f"attaching {host}")
         yield name
     finally:
         for sidecar in sidecars:
-            run([engine, "rm", "--force", sidecar])
-        run([engine, "network", "rm", name])
+            client.run([engine, "rm", "--force", sidecar])
+        client.run([engine, "network", "rm", name])

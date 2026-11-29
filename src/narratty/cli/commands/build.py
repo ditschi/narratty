@@ -114,7 +114,7 @@ def build_command(
 ) -> None:
     """Build the narrated video (or asciicast)."""
     from narratty.build import build, build_cast, default_output
-    from narratty.container import delegate
+    from narratty.container import DelegateOptions, delegate
     from narratty.end_card import container_flag
     from narratty.environment import EnvironmentOptions
     from narratty.errors import UsageError
@@ -131,11 +131,7 @@ def build_command(
     suffix = ".html" if cast else ".draft.mp4" if draft else ".mp4"
     env = EnvironmentOptions(no_env, env_image, keep_env, rebuild_env)
     request = sandbox_request(workspace_mode, keep_workspace, allow_dirty, network, allow_host, yes, env)
-    code = delegate(
-        "build",
-        spec,
-        runtime=runtime,
-        image=image,
+    options = DelegateOptions(
         output=output or default_output(spec, suffix),
         work_dir=work_dir,
         extra_args=[
@@ -154,6 +150,7 @@ def build_command(
         sandbox=request,
         ignore_exit=ignore_exit,
     )
+    code = delegate("build", spec, runtime=runtime, image=image, options=options)
     if code is not None:
         raise typer.Exit(code)
 

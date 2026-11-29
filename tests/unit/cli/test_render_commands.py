@@ -9,6 +9,7 @@ from typer.testing import CliRunner
 
 from narratty.build import BuildResult
 from narratty.cli.app import app
+from narratty.container import DelegateOptions
 from narratty.errors import SyncError, UsageError
 from narratty.tts.base import TtsProvider
 from tests.helpers import plain
@@ -116,6 +117,13 @@ def test_build_cast_writes_page_cast_and_audio(spec: Path, monkeypatch: pytest.M
     assert "data:audio/mpeg;base64,SUQz" in page.read_text(encoding="utf-8")
 
 
+def _options(calls: list[dict[str, object]]) -> DelegateOptions:
+    """The options of the first delegated command."""
+    options = calls[0]["options"]
+    assert isinstance(options, DelegateOptions)
+    return options
+
+
 def test_build_cast_in_a_container(spec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict[str, object]] = []
 
@@ -126,8 +134,8 @@ def test_build_cast_in_a_container(spec: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr("narratty.container.delegate", fake_delegate)
     result = runner.invoke(app, ["build", str(spec), "-f", "cast", "--runtime", "docker"])
     assert result.exit_code == 0, result.output
-    assert calls[0]["output"] == spec.with_name("demo.html")
-    extra = calls[0]["extra_args"]
+    assert _options(calls).output == spec.with_name("demo.html")
+    extra = _options(calls).extra_args
     assert isinstance(extra, list) and extra[:2] == ["--format", "cast"]
 
 
@@ -184,8 +192,8 @@ def test_build_draft_in_a_container(spec: Path, monkeypatch: pytest.MonkeyPatch)
         app, ["build", str(spec), "--draft", "--subtitles", "files", "--runtime", "docker"]
     )
     assert result.exit_code == 0, result.output
-    assert calls[0]["output"] == spec.with_name("demo.draft.mp4")
-    extra = calls[0]["extra_args"]
+    assert _options(calls).output == spec.with_name("demo.draft.mp4")
+    extra = _options(calls).extra_args
     assert isinstance(extra, list) and extra[-3:] == ["--subtitles", "files", "--draft"]
 
 
