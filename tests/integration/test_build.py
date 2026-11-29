@@ -118,7 +118,7 @@ def test_build_command_leaves_the_workspace_alone(spec: Path) -> None:
 
 
 def test_replay_keeps_shell_state_without_recording_the_scene(tmp_path: Path) -> None:
-    from narratty.render.tape import build_tape
+    from narratty.render.tape import TapeOptions, build_tape
     from narratty.spec.loader import parse_spec
     from narratty.timeline import build_timeline
 
@@ -132,7 +132,9 @@ def test_replay_keeps_shell_state_without_recording_the_scene(tmp_path: Path) ->
     for replay in (frozenset(), frozenset({"first"})):
         name = "replay" if replay else "full"
         video, tape_path, exits = (tmp_path / f"{name}.{suffix}" for suffix in ("mp4", "tape", "log"))
-        tape = build_tape(spec, build_timeline(spec, {}), video, exit_log=exits, replay_scenes=replay)
+        tape = build_tape(
+            spec, build_timeline(spec, {}), video, TapeOptions(exit_log=exits, replay_scenes=replay)
+        )
         tape_path.write_text(tape.text, encoding="utf-8")
         media.run_vhs(tape_path, tmp_path)
         assert '0\ttest "$REPLAY_VALUE" = ready' in exits.read_text(encoding="utf-8")

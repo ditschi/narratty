@@ -34,7 +34,16 @@ from narratty.render.script import (
 from narratty.spec.model import Spec, Terminal
 from narratty.timeline import Timeline
 
-__all__ = ["FRAMERATE", "Tape", "build_tape", "generate_tape", "prompt_setup", "quote_chunks", "uses_fast"]
+__all__ = [
+    "FRAMERATE",
+    "Tape",
+    "TapeOptions",
+    "build_tape",
+    "generate_tape",
+    "prompt_setup",
+    "quote_chunks",
+    "uses_fast",
+]
 
 FRAMERATE = 30
 # The shells VHS's `Set Shell` accepts (charmbracelet/vhs shell.go). Any other shell
@@ -109,12 +118,8 @@ def step_lines(step: Step, marks: Path | None = None) -> list[str]:
     VHS logs it as it happens, which locates it in the video.
     """
     match step:
-        case Type(text, speed):
-            return [f"Type@{speed}ms {literal}" for literal in quote_chunks(text)]
-        case Press(key, speed, count):
-            return [f"{key}@{speed}ms" + (f" {count}" if count else "")]
-        case Ctrl(char):
-            return [f"Ctrl+{char}"]
+        case Type() | Press() | Ctrl():
+            return _key_lines(step)
         case Sleep(ms):
             return [f"Sleep {ms}ms"]
         case WaitScreen():
@@ -127,6 +132,17 @@ def step_lines(step: Step, marks: Path | None = None) -> list[str]:
             return [f"# cue: {label}", *_marker(marks, f"cue-{label}")]
         case Mark() | TimelapseEnd():
             return _section_lines(step, marks)
+    raise AssertionError(step)  # pragma: no cover
+
+
+def _key_lines(step: Type | Press | Ctrl) -> list[str]:
+    match step:
+        case Type(text, speed):
+            return [f"Type@{speed}ms {literal}" for literal in quote_chunks(text)]
+        case Press(key, speed, count):
+            return [f"{key}@{speed}ms" + (f" {count}" if count else "")]
+        case Ctrl(char):
+            return [f"Ctrl+{char}"]
     raise AssertionError(step)  # pragma: no cover
 
 
@@ -198,105 +214,105 @@ class Tape:
     pauses: tuple[Pause, ...]
 
 
+@dataclass(frozen=True)
+class TapeOptions:
+    """How a tape records, beyond the spec and its timeline.
+
+    ``python`` is the interpreter that draws the end card (default: the running one).
+    ``marks`` is where scene markers go (needed to speed up timelapse scenes).
+    ``exit_log`` receives the commands' exit codes (see ``narratty.render.exits``).
+    ``placement`` says where the shell and narratty's helpers run. ``fast`` shortens
+    long pauses (see ``narratty.render.pauses``); a scene's own ``fast`` overrides it.
+    ``replay_scenes`` runs visible scenes without recording them; their actions still
+    run in the same shell.
+    """
+
+    python: str | None = None
+    framerate: int = FRAMERATE
+    marks: Path | None = None
+    exit_log: Path | None = None
+    placement: HelperPlacement | None = None
+    fast: bool = False
+    replay_scenes: frozenset[str] = frozenset()
+
+
 def uses_fast(spec: Spec, fast: bool) -> bool:
     """Whether any scene may have its pauses shortened."""
     return any(fast if scene.fast is None else scene.fast for scene in spec.scenes)
 
 
-def generate_tape(
-    spec: Spec,
-    timeline: Timeline,
-    output: Path,
-    *,
-    python: str | None = None,
-    framerate: int = FRAMERATE,
-    marks: Path | None = None,
-    exit_log: Path | None = None,
-    placement: HelperPlacement | None = None,
-) -> str:
-    """The complete tape rendering ``spec`` into ``output``.
-
-    ``python`` is the interpreter that draws the end card (default: the running one).
-    ``marks`` is where scene markers go (needed to speed up timelapse scenes).
-    ``exit_log`` receives the commands' exit codes (see ``narratty.render.exits``).
-    ``placement`` says where the shell and narratty's helpers run.
-    """
-    tape = build_tape(
-        spec,
-        timeline,
-        output,
-        python=python,
-        framerate=framerate,
-        marks=marks,
-        exit_log=exit_log,
-        placement=placement,
-    )
-    return tape.text
+def generate_tape(spec: Spec, timeline: Timeline, output: Path, options: TapeOptions | None = None) -> str:
+    """The complete tape rendering ``spec`` into ``output`` (see :class:`TapeOptions`)."""
+    return build_tape(spec, timeline, output, options).text
 
 
-def build_tape(
-    spec: Spec,
-    timeline: Timeline,
-    output: Path,
-    *,
-    python: str | None = None,
-    framerate: int = FRAMERATE,
-    marks: Path | None = None,
-    exit_log: Path | None = None,
-    placement: HelperPlacement | None = None,
-    fast: bool = False,
-    replay_scenes: frozenset[str] = frozenset(),
-) -> Tape:
-    """The tape rendering ``spec`` into ``output`` (see :func:`generate_tape`).
-
-    ``fast`` shortens long pauses (see ``narratty.render.pauses``); a scene's own
-    ``fast`` overrides it. ``replay_scenes`` runs visible scenes without recording
-    them; their actions still run in the same shell.
-    """
-    term = spec.terminal
-    tape = _Writer(fast, marks)
-    placement = placement or HelperPlacement()
-    shell = placement.shell(spec)
-    vhs_shell = shell if shell in VHS_SHELLS else "bash"
-    tape.raw(
-        f"# narratty tape for {json.dumps(spec.meta.title)}",
-        f"Output {json.dumps(str(output))}",
-        f"Set Shell {vhs_shell}",
-        f"Set Width {term.width}",
-        f"Set Height {term.height - frame_px(spec)}",
-        f"Set FontSize {term.font_size}",
-        f"Set FontFamily {json.dumps(FONT_FAMILY)}",
-        f"Set Theme {vhs_theme(term)}",
-        f"Set TypingSpeed {term.typing_speed_ms}ms",
-        f"Set Framerate {framerate}",
-    )
-    if uses_fast(spec, fast):
-        tape.raw("Set CursorBlink false")  # a repeated frame would stop the blinking
-    tape.raw("")
-    python = python or sys.executable
-    if shell != vhs_shell:
-        tape.steps(hidden([Type(f"exec {shell}", 1), Press("Enter", 1)]))
-    tape.steps(setup_steps(spec, placement, exit_log))
-    if timeline.lead_in_ms:
-        tape.steps([Sleep(timeline.lead_in_ms)])
-    for scene in spec.scenes:
-        tape.raw("")
-        steps = scene_steps(spec, scene, timeline.scene(scene.id), placement=placement)
-        if scene.id in replay_scenes and not scene.hidden:
-            steps = [
-                Hide(),
-                *(step for step in steps if not isinstance(step, Hide | Show | Mark | Cue | TimelapseEnd)),
-                Show(),
-            ]
-        tape.steps(steps)
-    tape.raw("")
-    tape.steps([Cue(END_CUE)])
-    if timeline.tail_ms:
-        tape.steps([Sleep(timeline.tail_ms)])
-    if timeline.end_card_ms:
-        tape.raw("")
-        card = end_card_steps(
-            spec, timeline, python, remote=placement.bridged, local_shell=placement.shell(spec)
-        )
-        tape.steps(teardown_steps(spec) + card)
+def build_tape(spec: Spec, timeline: Timeline, output: Path, options: TapeOptions | None = None) -> Tape:
+    """The tape rendering ``spec`` into ``output``, with its commands and shortened pauses."""
+    builder = _TapeBuilder(spec, timeline, options or TapeOptions())
+    builder.header(output)
+    builder.scenes()
+    builder.ending()
+    tape = builder.tape
     return Tape("\n".join(tape.lines) + "\n", tuple(tape.commands), tuple(tape.pauses))
+
+
+_RECORDING_STEPS = (Hide, Show, Mark, Cue, TimelapseEnd)
+
+
+class _TapeBuilder:
+    """Writes the parts of one tape: settings and setup, the scenes, the end."""
+
+    def __init__(self, spec: Spec, timeline: Timeline, options: TapeOptions) -> None:
+        self.spec, self.timeline, self.options = spec, timeline, options
+        self.placement = options.placement or HelperPlacement()
+        self.tape = _Writer(options.fast, options.marks)
+
+    def header(self, output: Path) -> None:
+        """The settings, then the steps that prepare the shell."""
+        spec, term = self.spec, self.spec.terminal
+        shell = self.placement.shell(spec)
+        vhs_shell = shell if shell in VHS_SHELLS else "bash"
+        self.tape.raw(
+            f"# narratty tape for {json.dumps(spec.meta.title)}",
+            f"Output {json.dumps(str(output))}",
+            f"Set Shell {vhs_shell}",
+            f"Set Width {term.width}",
+            f"Set Height {term.height - frame_px(spec)}",
+            f"Set FontSize {term.font_size}",
+            f"Set FontFamily {json.dumps(FONT_FAMILY)}",
+            f"Set Theme {vhs_theme(term)}",
+            f"Set TypingSpeed {term.typing_speed_ms}ms",
+            f"Set Framerate {self.options.framerate}",
+        )
+        if uses_fast(spec, self.options.fast):
+            self.tape.raw("Set CursorBlink false")  # a repeated frame would stop the blinking
+        self.tape.raw("")
+        if shell != vhs_shell:
+            self.tape.steps(hidden([Type(f"exec {shell}", 1), Press("Enter", 1)]))
+        self.tape.steps(setup_steps(spec, self.placement, self.options.exit_log))
+        if self.timeline.lead_in_ms:
+            self.tape.steps([Sleep(self.timeline.lead_in_ms)])
+
+    def scenes(self) -> None:
+        """Each scene's steps; replayed scenes run hidden, without markers."""
+        for scene in self.spec.scenes:
+            self.tape.raw("")
+            steps = scene_steps(self.spec, scene, self.timeline.scene(scene.id), placement=self.placement)
+            if scene.id in self.options.replay_scenes and not scene.hidden:
+                steps = [Hide(), *(step for step in steps if not isinstance(step, _RECORDING_STEPS)), Show()]
+            self.tape.steps(steps)
+
+    def ending(self) -> None:
+        """The end cue, the tail and the end card."""
+        spec, timeline = self.spec, self.timeline
+        self.tape.raw("")
+        self.tape.steps([Cue(END_CUE)])
+        if timeline.tail_ms:
+            self.tape.steps([Sleep(timeline.tail_ms)])
+        if timeline.end_card_ms:
+            self.tape.raw("")
+            python = self.options.python or sys.executable
+            card = end_card_steps(
+                spec, timeline, python, remote=self.placement.bridged, local_shell=self.placement.shell(spec)
+            )
+            self.tape.steps(teardown_steps(spec) + card)

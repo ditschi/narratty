@@ -20,7 +20,7 @@ from narratty.render.pauses import (
     running_command,
     shift_positions,
 )
-from narratty.render.tape import build_tape
+from narratty.render.tape import TapeOptions, build_tape
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
 
@@ -39,7 +39,7 @@ scenes:
 
 def _tape(fast: bool) -> tuple[str, tuple[str, ...], tuple[Pause, ...]]:
     spec = parse_spec(SPEC, Path("t.narratty.yaml"))
-    tape = build_tape(spec, build_timeline(spec, {"intro": 4000}), Path("/out/v.mp4"), fast=fast)
+    tape = build_tape(spec, build_timeline(spec, {"intro": 4000}), Path("/out/v.mp4"), TapeOptions(fast=fast))
     return tape.text, tape.commands, tape.pauses
 
 

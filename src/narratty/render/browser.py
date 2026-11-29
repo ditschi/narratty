@@ -13,6 +13,9 @@ Mermaid diagrams (``.mermaid`` elements) on a page that does not draw them itsel
 drawn with a local ``mermaid.min.js`` before the capture, so they need no network.
 """
 
+# aihealth: disable=primitive_obsession -- the DevTools protocol speaks in method names, session
+# ids, file descriptors and pixel sizes; wrapping each in a class would only add indirection.
+
 from __future__ import annotations
 
 import base64
@@ -26,16 +29,26 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from narratty.errors import MissingDependencyError, RenderError
 from narratty.render import slides
 from narratty.render.overlays import FADE_MS, OverlayImage, Shown, frame_px
 from narratty.render.script import END_CUE, overlay_cue
-from narratty.spec.model import Browser, ShowBrowser, ShowOverlay, ShowSlide, Slide, Spec, Terminal
+from narratty.spec.model import (
+    Action,
+    Browser,
+    Scene,
+    ShowBrowser,
+    ShowOverlay,
+    ShowSlide,
+    Slide,
+    Spec,
+    Terminal,
+)
 
 CHROMIUM_NAMES = (
     "chromium",
@@ -113,10 +126,11 @@ RUN_MERMAID_JS = (
 def capture_note(spec: Spec) -> str | None:
     """The log line for drawing the spec's browser views and slides, or None without any."""
     actions = [action for scene in spec.scenes for action in scene.actions]
-    views = sum(isinstance(action, ShowBrowser) for action in actions)
-    shown = sum(isinstance(action, ShowSlide) for action in actions)
-    parts = [f"{views} browser view{'s' if views != 1 else ''}"] if views else []
-    parts += [f"{shown} slide{'s' if shown != 1 else ''}"] if shown else []
+    counts = (
+        (sum(isinstance(action, ShowBrowser) for action in actions), "browser view"),
+        (sum(isinstance(action, ShowSlide) for action in actions), "slide"),
+    )
+    parts = [f"{count} {noun}{'s' if count != 1 else ''}" for count, noun in counts if count]
     return f"capturing {' and '.join(parts)}" if parts else None
 
 
@@ -143,31 +157,51 @@ def schedule(spec: Spec, times: Mapping[str, int]) -> list[View]:
     """
     end = times[END_CUE]
     visible = [scene for scene in spec.scenes if not scene.hidden]
-    views: list[View] = []
+    planner = _Planner(times)
     for number, scene in enumerate(visible):
-        scene_end = times[visible[number + 1].id] if number + 1 < len(visible) else end
+        planner.add(scene, times[visible[number + 1].id] if number + 1 < len(visible) else end)
+    return [view for view in planner.views if view.end_ms > view.start_ms]
+
+
+def _planned(scene_id: str, action: Action) -> tuple[View, int | None] | None:
+    """The view ``action`` shows and how long it may stay up; None for other actions."""
+    if isinstance(action, ShowBrowser):
+        return View(action.browser, 0, 0, scene_id), action.browser.duration_ms
+    if isinstance(action, ShowSlide):
+        return View(None, 0, 0, scene_id, action.slide), action.slide.duration_ms
+    return None
+
+
+class _Planner:
+    """The views in order; a view that replaces or follows another ends that one."""
+
+    def __init__(self, times: Mapping[str, int]) -> None:
+        self.times = times
+        self.views: list[View] = []
+
+    def add(self, scene: Scene, scene_end: int) -> None:
+        """Add the views of ``scene``, which ends at ``scene_end``."""
         for index, action in enumerate(scene.actions):
-            if isinstance(action, ShowBrowser):
-                view = View(action.browser, 0, 0, scene.id)
-                duration = action.browser.duration_ms
-            elif isinstance(action, ShowSlide):
-                view = View(None, 0, 0, scene.id, action.slide)
-                duration = action.slide.duration_ms
-            else:
+            planned = _planned(scene.id, action)
+            if planned is None:
                 continue
-            start = times[overlay_cue(scene.id, index)]
+            view, duration = planned
+            start = self.times[overlay_cue(scene.id, index)]
             stop = scene_end if duration is None else min(scene_end, start + duration)
-            joined = False
-            if views:
-                last = views[-1]
-                bridged = last.end_ms == times[scene.id] and all(
-                    isinstance(before, ShowOverlay) for before in scene.actions[:index]
-                )
-                if last.end_ms >= start or bridged:
-                    views[-1] = replace(last, end_ms=start)
-                    joined = True
-            views.append(replace(view, start_ms=start, end_ms=stop, joined=joined))
-    return [view for view in views if view.end_ms > view.start_ms]
+            joined = bool(self.views) and self._end_last(start, scene, index)
+            self.views.append(replace(view, start_ms=start, end_ms=stop, joined=joined))
+
+    def _end_last(self, start: int, scene: Scene, index: int) -> bool:
+        """End the last view at ``start`` if it is still up then, or if only text overlays
+        come between its end at the start of ``scene`` and action ``index``."""
+        last = self.views[-1]
+        bridged = last.end_ms == self.times[scene.id] and all(
+            isinstance(before, ShowOverlay) for before in scene.actions[:index]
+        )
+        if last.end_ms >= start or bridged:
+            self.views[-1] = replace(last, end_ms=start)
+            return True
+        return False
 
 
 def without_frame_titles(views: Sequence[View], shown: Sequence[Shown]) -> list[View]:
@@ -175,17 +209,21 @@ def without_frame_titles(views: Sequence[View], shown: Sequence[Shown]) -> list[
     result = []
     for view in views:
         slide = view.slide
-        if slide is not None and slide.title and slide.html is None:
-            framed = any(
-                item.look.position == "frame"
-                and item.text == slide.title
-                and item.start_ms <= view.start_ms < item.end_ms
-                for item in shown
-            )
-            if framed:
-                view = replace(view, slide=slide.model_copy(update={"title": None}))
+        if _titled(slide) and any(_frames_title(item, slide, view) for item in shown):
+            view = replace(view, slide=slide.model_copy(update={"title": None}))
         result.append(view)
     return result
+
+
+def _titled(slide: Slide | None) -> TypeGuard[Slide]:
+    """Whether ``slide`` is a generated slide with a title."""
+    return slide is not None and bool(slide.title) and slide.html is None
+
+
+def _frames_title(item: Shown, slide: Slide, view: View) -> bool:
+    """Whether ``item`` shows the title of ``slide`` in the frame as ``view`` appears."""
+    at_start = item.start_ms <= view.start_ms < item.end_ms
+    return item.look.position == "frame" and item.text == slide.title and at_start
 
 
 def scaled(views: Sequence[View], factor: float) -> list[View]:
@@ -237,11 +275,8 @@ def page_url(url: str, workspace: Path) -> str:
 
 def check_network(spec: Spec, url: str) -> None:
     """A web page cannot load in the container without network access."""
-    if (
-        url.startswith(("http://", "https://"))
-        and os.environ.get("NARRATTY_IN_CONTAINER")
-        and spec.sandbox.network == "none"
-    ):
+    offline = bool(os.environ.get("NARRATTY_IN_CONTAINER")) and spec.sandbox.network == "none"
+    if offline and url.startswith(("http://", "https://")):
         raise RenderError(
             f"browser: {url} needs network access",
             hint="set 'sandbox: {network: full}' in the spec, or show a local HTML file",
@@ -303,33 +338,71 @@ def _pipe_fds(commands: int, replies: int) -> None:
     os.dup2(replies, 4)
 
 
-def capture(
-    url: str, width: int, view_px: int, scroll: str | int, load_ms: int, path: Path, *, chromium: str
-) -> int:
-    """Screenshot ``url`` in a ``width`` × ``view_px`` viewport into ``path`` (PNG).
+@dataclass(frozen=True)
+class Capture:
+    """A page to capture: ``url`` in a ``width`` × ``view_px`` viewport.
 
-    The image is taller than the viewport by the distance to scroll: with ``auto`` the
-    rest of the page, at most ``MAX_SCREENS`` screens in all. Returns that distance.
+    The capture waits up to ``load_ms`` for the page to load. The image is taller than the
+    viewport by the distance to ``scroll``: ``none``, a number of pixels, or with ``auto``
+    the rest of the page, at most ``MAX_SCREENS`` screens in all.
     """
+
+    url: str
+    width: int
+    view_px: int
+    scroll: str | int = "none"
+    load_ms: int = SLIDE_LOAD_MS
+
+    def scroll_px(self, page_px: Any) -> int:
+        """The distance to scroll on a page ``page_px`` high (None: unknown)."""
+        if page_px is None:
+            page_px = self.view_px
+        if self.scroll == "auto":
+            return max(0, min(int(page_px), self.view_px * MAX_SCREENS) - self.view_px)
+        return 0 if self.scroll == "none" else int(self.scroll)
+
+
+def capture(page: Capture, path: Path, *, chromium: str) -> int:
+    """Screenshot ``page`` into ``path`` (PNG); returns the distance it scrolls."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    with _headless(chromium) as tools:
+        try:
+            tab = _Tab.open(tools, page)
+            tab.draw_mermaid()
+            distance = page.scroll_px(tab.evaluate(PAGE_HEIGHT_JS))
+            path.write_bytes(tab.screenshot(page.width, page.view_px + distance))
+            with contextlib.suppress(RenderError, TimeoutError, OSError):
+                tools.call("Browser.close", timeout_s=5)
+        except TimeoutError as error:
+            raise RenderError(f"browser: Chromium did not answer while capturing {page.url}") from error
+    return distance
+
+
+def _chromium_argv(chromium: str, profile: str) -> list[str]:
+    argv = [
+        chromium,
+        "--headless",
+        "--disable-gpu",
+        "--hide-scrollbars",
+        "--no-first-run",
+        "--remote-debugging-pipe",
+        f"--user-data-dir={profile}",
+    ]
+    if os.environ.get("VHS_NO_SANDBOX") or os.geteuid() == 0:
+        argv.append("--no-sandbox")
+    return argv
+
+
+@contextlib.contextmanager
+def _headless(chromium: str) -> Iterator[_DevTools]:
+    """A headless Chromium on a fresh profile, stopped with its helper processes afterwards."""
     to_chromium, chromium_in = os.pipe()
     chromium_out, from_chromium = os.pipe()
     # Chromium's helper processes may still write to the profile while it is removed.
     with tempfile.TemporaryDirectory(prefix="narratty-chromium-", ignore_cleanup_errors=True) as profile:
-        argv = [
-            chromium,
-            "--headless",
-            "--disable-gpu",
-            "--hide-scrollbars",
-            "--no-first-run",
-            "--remote-debugging-pipe",
-            f"--user-data-dir={profile}",
-        ]
-        if os.environ.get("VHS_NO_SANDBOX") or os.geteuid() == 0:
-            argv.append("--no-sandbox")
         # Chromium reads commands from fd 3 and writes replies to fd 4.
         process = subprocess.Popen(  # noqa: S603
-            argv,
+            _chromium_argv(chromium, profile),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,  # chatty; an undrained pipe would block it
@@ -339,53 +412,8 @@ def capture(
         )
         os.close(to_chromium)
         os.close(from_chromium)
-        tools = _DevTools(process, chromium_in, chromium_out)
         try:
-            # The first start of a fresh profile can take a while on slow machines.
-            target = tools.call("Target.createTarget", timeout_s=STARTUP_S, url="about:blank")["targetId"]
-            session = tools.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
-            tools.call(
-                "Emulation.setDeviceMetricsOverride",
-                session,
-                width=width,
-                height=view_px,
-                deviceScaleFactor=1,
-                mobile=False,
-            )
-            tools.call("Page.enable", session)
-            navigation = tools.call("Page.navigate", session, url=url)
-            if navigation.get("errorText"):
-                raise RenderError(f"browser: could not load {url}: {navigation['errorText']}")
-            tools.wait_for("Page.loadEventFired", load_ms / 1000)
-            time.sleep(SETTLE_MS / 1000)  # web fonts, late layout
-            if _evaluate(tools, session, NEEDS_MERMAID_JS):
-                _evaluate(tools, session, find_mermaid().read_text(encoding="utf-8"), timeout_s=60)
-                try:
-                    if _evaluate(tools, session, NEEDS_FONTAWESOME):
-                        _register_fontawesome(tools, session)
-                    _evaluate(tools, session, RUN_MERMAID_JS, timeout_s=60, await_promise=True)
-                except RenderError as error:
-                    raise RenderError(f"browser: Mermaid cannot draw a diagram: {error.message}") from error
-            page_px = _evaluate(tools, session, PAGE_HEIGHT_JS)
-            if page_px is None:
-                page_px = view_px
-            if scroll == "auto":
-                distance = max(0, min(int(page_px), view_px * MAX_SCREENS) - view_px)
-            else:
-                distance = 0 if scroll == "none" else int(scroll)
-            shot = tools.call(
-                "Page.captureScreenshot",
-                session,
-                timeout_s=60,
-                format="png",
-                captureBeyondViewport=True,
-                clip={"x": 0, "y": 0, "width": width, "height": view_px + distance, "scale": 1},
-            )
-            path.write_bytes(base64.b64decode(shot["data"]))
-            with contextlib.suppress(RenderError, TimeoutError, OSError):
-                tools.call("Browser.close", timeout_s=5)
-        except TimeoutError as error:
-            raise RenderError(f"browser: Chromium did not answer while capturing {url}") from error
+            yield _DevTools(process, chromium_in, chromium_out)
         finally:
             os.close(chromium_in)
             os.close(chromium_out)
@@ -394,43 +422,94 @@ def capture(
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-    return distance
 
 
-def _evaluate(
-    tools: _DevTools, session: str, expression: str, *, timeout_s: float = 30, await_promise: bool = False
-) -> Any:
-    """The value of ``expression`` in the page; a thrown error becomes a :class:`RenderError`."""
-    reply = tools.call(
-        "Runtime.evaluate",
-        session,
-        timeout_s=timeout_s,
-        expression=expression,
-        returnByValue=True,
-        awaitPromise=await_promise,
-    )
-    if details := reply.get("exceptionDetails"):
-        exception = details.get("exception") or {}
-        message = exception.get("description") or exception.get("value") or details.get("text", "")
-        lines = [line for line in str(message).splitlines() if not line.startswith("    at ")]
-        raise RenderError("\n".join(lines).removeprefix("Error: ").strip())
-    return reply["result"].get("value")
+class _Tab:
+    """A page open in Chromium, attached over DevTools."""
 
+    def __init__(self, tools: _DevTools, session: str) -> None:
+        self.tools, self.session = tools, session
 
-def _register_fontawesome(tools: _DevTools, session: str) -> None:
-    """Register the bundled Iconify Font Awesome pack before Mermaid draws a diagram."""
-    path = os.environ.get(FONTAWESOME_ENV)
-    if not path:
-        raise MissingDependencyError(
-            "Mermaid Font Awesome icons need the fa6-solid Iconify pack",
-            hint=f"set {FONTAWESOME_ENV} to its icons.json file or render in the narratty image",
+    @classmethod
+    def open(cls, tools: _DevTools, page: Capture) -> _Tab:
+        """Load ``page`` in a new tab and give it time to settle."""
+        # The first start of a fresh profile can take a while on slow machines.
+        target = tools.call("Target.createTarget", timeout_s=STARTUP_S, url="about:blank")["targetId"]
+        tab = cls(tools, tools.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"])
+        tab.call(
+            "Emulation.setDeviceMetricsOverride",
+            width=page.width,
+            height=page.view_px,
+            deviceScaleFactor=1,
+            mobile=False,
         )
-    try:
-        icons = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise RenderError(f"browser: cannot load the Font Awesome icon pack at {path}: {error}") from error
-    pack = json.dumps({"name": "fa", "icons": icons}, separators=(",", ":"))
-    _evaluate(tools, session, f"mermaid.registerIconPacks([{pack}]);", timeout_s=60)
+        tab.call("Page.enable")
+        navigation = tab.call("Page.navigate", url=page.url)
+        if navigation.get("errorText"):
+            raise RenderError(f"browser: could not load {page.url}: {navigation['errorText']}")
+        tools.wait_for("Page.loadEventFired", page.load_ms / 1000)
+        time.sleep(SETTLE_MS / 1000)  # web fonts, late layout
+        return tab
+
+    def call(self, method: str, timeout_s: float = 30, **params: Any) -> Any:
+        """Send one command to the page (see :meth:`_DevTools.call`)."""
+        return self.tools.call(method, self.session, timeout_s=timeout_s, **params)
+
+    def evaluate(self, expression: str, *, timeout_s: float = 30, await_promise: bool = False) -> Any:
+        """The value of ``expression`` in the page; a thrown error becomes a :class:`RenderError`."""
+        reply = self.call(
+            "Runtime.evaluate",
+            timeout_s=timeout_s,
+            expression=expression,
+            returnByValue=True,
+            awaitPromise=await_promise,
+        )
+        if details := reply.get("exceptionDetails"):
+            exception = details.get("exception") or {}
+            message = exception.get("description") or exception.get("value") or details.get("text", "")
+            lines = [line for line in str(message).splitlines() if not line.startswith("    at ")]
+            raise RenderError("\n".join(lines).removeprefix("Error: ").strip())
+        return reply["result"].get("value")
+
+    def draw_mermaid(self) -> None:
+        """Draw the page's Mermaid diagrams with the local ``mermaid.min.js`` if it does not."""
+        if not self.evaluate(NEEDS_MERMAID_JS):
+            return
+        self.evaluate(find_mermaid().read_text(encoding="utf-8"), timeout_s=60)
+        try:
+            if self.evaluate(NEEDS_FONTAWESOME):
+                self._register_fontawesome()
+            self.evaluate(RUN_MERMAID_JS, timeout_s=60, await_promise=True)
+        except RenderError as error:
+            raise RenderError(f"browser: Mermaid cannot draw a diagram: {error.message}") from error
+
+    def _register_fontawesome(self) -> None:
+        """Register the bundled Iconify Font Awesome pack before Mermaid draws a diagram."""
+        path = os.environ.get(FONTAWESOME_ENV)
+        if not path:
+            raise MissingDependencyError(
+                "Mermaid Font Awesome icons need the fa6-solid Iconify pack",
+                hint=f"set {FONTAWESOME_ENV} to its icons.json file or render in the narratty image",
+            )
+        try:
+            icons = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise RenderError(
+                f"browser: cannot load the Font Awesome icon pack at {path}: {error}"
+            ) from error
+        pack = json.dumps({"name": "fa", "icons": icons}, separators=(",", ":"))
+        self.evaluate(f"mermaid.registerIconPacks([{pack}]);", timeout_s=60)
+
+    def screenshot(self, width: int, height: int) -> bytes:
+        """The top ``width`` × ``height`` pixels of the page as a PNG, beyond the viewport too."""
+        shot = self.call(
+            "Page.captureScreenshot",
+            timeout_s=60,
+            format="png",
+            captureBeyondViewport=True,
+            clip={"x": 0, "y": 0, "width": width, "height": height, "scale": 1},
+        )
+        return base64.b64decode(shot["data"])
 
 
 # ── drawing ───────────────────────────────────────────────────────────────────
@@ -487,11 +566,11 @@ def shoot(spec: Spec, views: Sequence[View], workspace: Path, directory: Path) -
     """Capture each view's page and draw its bar into ``directory``."""
     if not views:
         return []
-    chromium = find_chromium()
+    camera = _Camera(spec, workspace, directory, find_chromium())
     shots = []
     for number, view in enumerate(views):
         try:
-            shots.append(_shoot(spec, view, workspace, directory, number, chromium))
+            shots.append(camera.shot(view, number))
         except RenderError as error:
             if not view.scene_id:
                 raise
@@ -499,28 +578,47 @@ def shoot(spec: Spec, views: Sequence[View], workspace: Path, directory: Path) -
     return shots
 
 
-def _shoot(spec: Spec, view: View, workspace: Path, directory: Path, number: int, chromium: str) -> Shot:
-    width, height = spec.terminal.width, spec.terminal.height
-    page = directory / f"browser-{number}.png"
-    if view.slide is not None:
-        if view.slide.html is not None:
-            url = page_url(view.slide.html, workspace)
+@dataclass(frozen=True)
+class _Camera:
+    """Captures the views of ``spec`` with ``chromium`` into ``directory``."""
+
+    spec: Spec
+    workspace: Path
+    directory: Path
+    chromium: str
+
+    def shot(self, view: View, number: int) -> Shot:
+        """View ``number`` captured: a slide full screen, a web page below the frame and its bar."""
+        if view.slide is not None:
+            return self._slide(view, view.slide, number)
+        browser = view.browser
+        assert browser is not None
+        spec, page = self.spec, self.directory / f"browser-{number}.png"
+        width, bar_px = spec.terminal.width, bar_height(spec.terminal)
+        url = page_url(browser.url, self.workspace)
+        check_network(spec, url)
+        height = spec.terminal.height - frame_px(spec)  # a web page stays below the frame
+        request = Capture(url, width, height - bar_px, browser.scroll, browser.load_ms)
+        scroll_px = capture(request, page, chromium=self.chromium)
+        bar = draw_bar(
+            browser.address or browser.url, width, bar_px, self.directory / f"browser-{number}-bar.png"
+        )
+        return Shot(view, bar, page, height - bar_px, scroll_px)
+
+    def _slide(self, view: View, slide: Slide, number: int) -> Shot:
+        if slide.html is not None:
+            url = page_url(slide.html, self.workspace)
         else:
-            html_file = directory / f"slide-{number}.html"
+            html_file = self.directory / f"slide-{number}.html"
             html_file.parent.mkdir(parents=True, exist_ok=True)
-            html_file.write_text(slides.page(view.slide, slides.look_of(spec), workspace), encoding="utf-8")
+            html_file.write_text(
+                slides.page(slide, slides.look_of(self.spec), self.workspace), encoding="utf-8"
+            )
             url = html_file.as_uri()
-        capture(url, width, height, "none", SLIDE_LOAD_MS, page, chromium=chromium)
+        width, height = self.spec.terminal.width, self.spec.terminal.height
+        page = self.directory / f"browser-{number}.png"
+        capture(Capture(url, width, height), page, chromium=self.chromium)
         return Shot(view, None, page, height, 0)
-    browser = view.browser
-    assert browser is not None
-    bar_px = bar_height(spec.terminal)
-    url = page_url(browser.url, workspace)
-    check_network(spec, url)
-    height -= frame_px(spec)  # a web page stays below the frame
-    scroll_px = capture(url, width, height - bar_px, browser.scroll, browser.load_ms, page, chromium=chromium)
-    bar = draw_bar(browser.address or browser.url, width, bar_px, directory / f"browser-{number}-bar.png")
-    return Shot(view, bar, page, height - bar_px, scroll_px)
 
 
 def _overlap_ms(shots: Sequence[Shot], number: int) -> int:

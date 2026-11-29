@@ -182,7 +182,7 @@ def _take(planned: Plan, video: Path, site: RecordingSite, options: RenderOption
 
 def _record(take: _Take) -> _Vhs:
     """Write the tape and record it; the exit log ends up in the work directory."""
-    from narratty.render.tape import build_tape
+    from narratty.render.tape import TapeOptions, build_tape
 
     planned, site = take.planned, take.site
     if take.marks:
@@ -190,10 +190,7 @@ def _record(take: _Take) -> _Vhs:
     timeline = planned.timeline
     if take.options.cached_prefix is not None:
         timeline = replace(timeline, lead_in_ms=0)
-    tape = build_tape(
-        planned.spec,
-        timeline,
-        take.recording.resolve(),
+    options = TapeOptions(
         framerate=take.framerate,
         marks=take.marks,
         exit_log=(exit_log := fresh_exit_log(site.work, site.bridge)),
@@ -201,6 +198,7 @@ def _record(take: _Take) -> _Vhs:
         fast=take.options.fast,
         replay_scenes=take.options.replay_scenes,
     )
+    tape = build_tape(planned.spec, timeline, take.recording.resolve(), options)
     take.tape_path.write_text(tape.text, encoding="utf-8")
     vhs_log, jobs = _run_tape(take, tape, placement)
     collect_exit_log(site.bridge, exit_log, site.work)

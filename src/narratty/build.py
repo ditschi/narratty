@@ -323,16 +323,14 @@ def _mux(job: Job, silent: _Silent, mix: _Mix, mode: str) -> None:
     overlays = overlay_images(planned, silent.duration_ms, job.site, silent.layout)
     if overlays:
         job.say(f"drawing {len(overlays)} overlays")
-    media.mux(
-        silent.video,
-        mix.track,
-        job.output,
+    options = media.MuxOptions(
         subtitles=srt,
         burn=mode == "burn",
         overlays=overlays,
         fast=planned.draft,
         band=frame_px(planned.spec),
     )
+    media.mux(silent.video, mix.track, job.output, options=options)
     if mode == "files":
         SubtitleFiles.beside(job.output).write(cues)
 

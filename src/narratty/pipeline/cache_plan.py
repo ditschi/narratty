@@ -168,22 +168,17 @@ def _scene_recording_problem(candidate: SceneRecording, prefix: list[str]) -> st
 
 def store_scenes(cache: SceneCachePlan, planned: Plan, silent: Path, layout: timelapse.Layout) -> None:
     """Add entries for the freshly recorded scenes (see narratty.render.scene_cache)."""
+    from narratty.render.scene_cache import ScenePositions
+
     keys = {scene.id: cache.keys[scene.id] for scene in planned.spec.scenes if not scene.hidden}
+    positions = ScenePositions(layout.scene_starts_ms, layout.cues_ms["end"])
     reuse = cache.reuse
     if reuse.prefix is None:
-        cache.cache.put(keys, silent, layout.scene_starts_ms, layout.cues_ms["end"])
+        cache.cache.put(keys, silent, positions)
         return
     fresh = reuse.fresh
     if fresh.video is None:
         return
-    cache.cache.put(
-        keys,
-        fresh.video,
-        layout.scene_starts_ms,
-        layout.cues_ms["end"],
-        base=reuse.prefix,
-        video_starts_ms={
-            scene: fresh.positions[f"scene-{scene}"] for scene in keys if scene not in reuse.replay
-        },
-        video_end_ms=fresh.positions["cue-end"],
-    )
+    own = {scene: fresh.positions[f"scene-{scene}"] for scene in keys if scene not in reuse.replay}
+    own_positions = ScenePositions(own, fresh.positions["cue-end"])
+    cache.cache.put(keys, fresh.video, positions, base=reuse.prefix, video_positions=own_positions)

@@ -43,7 +43,7 @@ def test_an_overlay_shows_only_in_its_interval(tmp_path: Path) -> None:
     png = tmp_path / "overlay.png"
     Image.new("RGBA", (SIZE, SIZE), (255, 255, 255, 255)).save(png)
 
-    media.mux(video, audio, out, overlays=[OverlayImage(png, "0", "0", 2000, 4000)])
+    media.mux(video, audio, out, options=media.MuxOptions(overlays=[OverlayImage(png, "0", "0", 2000, 4000)]))
 
     assert media.probe(out).duration_ms == pytest.approx(6000, abs=100)
     before, during, after = (_pixel(out, seconds) for seconds in (1, 3, 5))
@@ -60,7 +60,7 @@ def test_the_frame_band_has_the_terminals_background(tmp_path: Path) -> None:
     )  # fmt: skip
     _ffmpeg("-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "2", str(audio))
 
-    media.mux(video, audio, out, band=16)
+    media.mux(video, audio, out, options=media.MuxOptions(band=16))
 
     size = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", str(out)],

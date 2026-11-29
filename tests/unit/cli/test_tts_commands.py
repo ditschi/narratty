@@ -100,12 +100,12 @@ def test_tts_prints_clip_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_scene_cache_can_be_inspected_and_pruned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from narratty.render.scene_cache import SceneCache
+    from narratty.render.scene_cache import SceneCache, ScenePositions
 
     monkeypatch.setenv("NARRATTY_CACHE_DIR", str(tmp_path / "cache"))
     video = tmp_path / "video.mp4"
     video.write_bytes(b"video")
-    SceneCache(tmp_path / "cache").put({"first": "key"}, video, {"first": 0}, 1000)
+    SceneCache(tmp_path / "cache").put({"first": "key"}, video, ScenePositions({"first": 0}, 1000))
     (tmp_path / "cache" / "scenes" / "videos" / "crashed.mp4.part").write_bytes(b"x")
     info = runner.invoke(app, ["cache", "info"])
     assert "1 scene entries, 1 recordings, 1 interrupted writes" in plain(info.output)

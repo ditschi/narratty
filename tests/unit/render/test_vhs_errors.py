@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from narratty.render.media import failed_scene, vhs_timeout
+from narratty.render.vhs_errors import failed_scene, vhs_timeout
 
 TAPE = """\
 Hide
