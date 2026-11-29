@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from narratty.build import CastOutputs, WorkspaceOptions, build_cast
+from narratty.build import CastOptions, CastOutputs, WorkspaceOptions, build_cast
 from narratty.render import media
 
 pytestmark = [
@@ -34,7 +34,7 @@ scenes:
 def test_build_cast(tmp_path: Path) -> None:
     spec = tmp_path / "demo.narratty.yaml"
     spec.write_text(SPEC, encoding="utf-8")
-    result = build_cast(spec, workspace=WorkspaceOptions(mode="rw"))
+    result = build_cast(spec, options=CastOptions(workspace=WorkspaceOptions(mode="rw")))
     outputs = CastOutputs(result.output)
     assert result.output == tmp_path / "demo.html"
     events = [json.loads(line) for line in outputs.cast.read_text(encoding="utf-8").splitlines()[1:]]

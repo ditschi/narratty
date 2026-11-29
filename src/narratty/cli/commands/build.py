@@ -120,32 +120,10 @@ class _Build:
         ]
 
     def run(self, request: SandboxRequest, log: Callable[[str], None]) -> BuildResult:
-        """Build the asciicast or the video here."""
-        return self._cast(request, log) if self.cast else self._video(request, log)
+        """Build the asciicast or the video here (a cast takes the options it shares with an mp4)."""
+        from narratty.build import BuildOptions, build, build_cast
 
-    def _cast(self, request: SandboxRequest, log: Callable[[str], None]) -> BuildResult:
-        from narratty.build import build_cast
-
-        return build_cast(
-            self.spec,
-            self.output,
-            work_dir=self.work_dir,
-            offline=self.offline,
-            workspace=request.workspace,
-            end_card=self.end_card,
-            subtitles=self.subtitle_mode,
-            fast=self.fast,
-            ignore_exit=self.ignore_exit,
-            sandbox=request,
-            log=log,
-        )
-
-    def _video(self, request: SandboxRequest, log: Callable[[str], None]) -> BuildResult:
-        from narratty.build import build
-
-        return build(
-            self.spec,
-            self.output,
+        options = BuildOptions(
             work_dir=self.work_dir,
             offline=self.offline,
             max_drift=self.max_drift,
@@ -155,11 +133,11 @@ class _Build:
             draft=self.draft,
             fast=self.fast,
             ignore_exit=self.ignore_exit,
-            sandbox=request,
-            log=log,
             scene_cache=self.scene_cache,
             refresh_scene_cache=self.refresh_scene_cache,
         )
+        builder = build_cast if self.cast else build
+        return builder(self.spec, self.output, options=options, sandbox=request, log=log)
 
 
 @with_option_groups

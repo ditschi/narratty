@@ -23,7 +23,7 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from narratty.build import CastOutputs, WorkspaceOptions, build, build_cast
+from narratty.build import BuildOptions, CastOptions, CastOutputs, WorkspaceOptions, build, build_cast
 from narratty.cli.app import app
 from narratty.container import SandboxRequest
 from narratty.environment import EnvironmentOptions
@@ -116,7 +116,9 @@ def _probe(tmp_path: Path) -> list[str]:
 
 def _video(spec: Path) -> Path:
     request = SandboxRequest(assume_yes=True)
-    result = build(spec, workspace=WorkspaceOptions(mode="rw"), sandbox=request, max_drift=10)
+    result = build(
+        spec, options=BuildOptions(workspace=WorkspaceOptions(mode="rw"), max_drift=10), sandbox=request
+    )
     return result.output
 
 
@@ -131,7 +133,7 @@ def _video_in_container(spec: Path) -> Path:
 
 def _cast(spec: Path, sandbox: SandboxRequest | None = None, mode: str = "rw") -> str:
     request = sandbox or SandboxRequest(assume_yes=True)
-    result = build_cast(spec, workspace=WorkspaceOptions(mode=mode), sandbox=request)
+    result = build_cast(spec, options=CastOptions(workspace=WorkspaceOptions(mode=mode)), sandbox=request)
     events = [json.loads(line) for line in CastOutputs(result.output).cast.read_text().splitlines()[1:]]
     return "".join(e[2] for e in events if e[1] == "o")
 
