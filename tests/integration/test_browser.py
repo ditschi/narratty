@@ -39,7 +39,10 @@ def test_capture_scrolls_without_stretching_the_page(
     page = tmp_path / "page.html"
     page.write_text(PAGE)
     shot = tmp_path / "shot.png"
-    assert browser.capture(page.as_uri(), 400, 300, scroll, 5000, shot, chromium=chromium) == distance
+    assert (
+        browser.capture(browser.Capture(page.as_uri(), 400, 300, scroll, 5000), shot, chromium=chromium)
+        == distance
+    )
     with Image.open(shot) as image:
         assert image.size == (400, 300 + distance)
         # 100vh stays the viewport's height although the image is taller.
@@ -52,11 +55,9 @@ def test_capture_draws_highlighted_code_slides(chromium: str, tmp_path: Path) ->
     page = slides.page(Slide(code='{\n  "status": "ok"\n}', lang="json", title="Response"), "dark", tmp_path)
     shot = tmp_path / "code.png"
     browser.capture(
-        "data:text/html;base64," + base64.b64encode(page.encode()).decode(),
-        600,
-        400,
-        "none",
-        5000,
+        browser.Capture(
+            "data:text/html;base64," + base64.b64encode(page.encode()).decode(), 600, 400, "none", 5000
+        ),
         shot,
         chromium=chromium,
     )
@@ -90,7 +91,9 @@ def _diagram(source: str, tmp_path: Path) -> str:
 def test_capture_draws_mermaid_diagrams(chromium: str, tmp_path: Path) -> None:
     shot = tmp_path / "shot.png"
     browser.capture(
-        _diagram("flowchart LR\n  a --> b\n", tmp_path), 400, 300, "none", 5000, shot, chromium=chromium
+        browser.Capture(_diagram("flowchart LR\n  a --> b\n", tmp_path), 400, 300, "none", 5000),
+        shot,
+        chromium=chromium,
     )
     with Image.open(shot) as image:
         counts = {color: count for count, color in image.convert("RGB").getcolors(maxcolors=100_000) or []}
@@ -111,11 +114,13 @@ def test_mermaid_labels_keep_their_size_under_the_slide_zoom(chromium: str, tmp_
         page = slides.page(Slide(mermaid=source), slides.Look(width=width, height=height), tmp_path)
         shot = tmp_path / f"{width}.png"
         browser.capture(
-            "data:text/html;base64," + base64.b64encode(page.encode()).decode(),
-            width,
-            height,
-            "none",
-            5000,
+            browser.Capture(
+                "data:text/html;base64," + base64.b64encode(page.encode()).decode(),
+                width,
+                height,
+                "none",
+                5000,
+            ),
             shot,
             chromium=chromium,
         )
@@ -133,11 +138,9 @@ def test_capture_focuses_mermaid_node(chromium: str, tmp_path: Path) -> None:
     )
     shot = tmp_path / "focused.png"
     browser.capture(
-        "data:text/html;base64," + base64.b64encode(page.encode()).decode(),
-        600,
-        400,
-        "none",
-        5000,
+        browser.Capture(
+            "data:text/html;base64," + base64.b64encode(page.encode()).decode(), 600, 400, "none", 5000
+        ),
         shot,
         chromium=chromium,
     )
@@ -151,11 +154,9 @@ def _accent_span(source: str, focus: str, chromium: str, tmp_path: Path) -> tupl
     page = slides.page(Slide(mermaid=source, focus=focus), FOCUS_LOOK, tmp_path)
     shot = tmp_path / "focused.png"
     browser.capture(
-        "data:text/html;base64," + base64.b64encode(page.encode()).decode(),
-        600,
-        400,
-        "none",
-        5000,
+        browser.Capture(
+            "data:text/html;base64," + base64.b64encode(page.encode()).decode(), 600, 400, "none", 5000
+        ),
         shot,
         chromium=chromium,
     )
@@ -215,11 +216,9 @@ def test_focus_on_a_missing_id_lists_the_rendered_ones(chromium: str, tmp_path: 
         r"api-gateway, api\)",
     ):
         browser.capture(
-            "data:text/html;base64," + base64.b64encode(page.encode()).decode(),
-            400,
-            300,
-            "none",
-            5000,
+            browser.Capture(
+                "data:text/html;base64," + base64.b64encode(page.encode()).decode(), 400, 300, "none", 5000
+            ),
             tmp_path / "x.png",
             chromium=chromium,
         )
@@ -236,11 +235,9 @@ def test_capture_draws_fontawesome_icons_offline(chromium: str, tmp_path: Path) 
         tmp_path,
     )
     browser.capture(
-        "data:text/html;base64," + base64.b64encode(page.encode()).decode(),
-        600,
-        400,
-        "none",
-        5000,
+        browser.Capture(
+            "data:text/html;base64," + base64.b64encode(page.encode()).decode(), 600, 400, "none", 5000
+        ),
         tmp_path / "fontawesome.png",
         chromium=chromium,
     )
@@ -250,11 +247,7 @@ def test_capture_draws_fontawesome_icons_offline(chromium: str, tmp_path: Path) 
 def test_mermaid_errors_name_the_problem(chromium: str, tmp_path: Path) -> None:
     with pytest.raises(RenderError, match="Mermaid cannot draw a diagram: Parse error") as error:
         browser.capture(
-            _diagram("flowchart LR\n  a -->\n", tmp_path),
-            400,
-            300,
-            "none",
-            5000,
+            browser.Capture(_diagram("flowchart LR\n  a -->\n", tmp_path), 400, 300, "none", 5000),
             tmp_path / "x.png",
             chromium=chromium,
         )
