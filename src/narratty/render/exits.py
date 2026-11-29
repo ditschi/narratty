@@ -14,9 +14,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 
 from narratty.errors import CommandError
-from narratty.render.script import Context, Ctrl, Press, Type, action_steps
+from narratty.render.script import Context, Ctrl, Press, Step, Type, action_steps
 from narratty.spec.model import ExpectExit, Run, Scene, Spec
 from narratty.timeline import Pacing
 
@@ -66,6 +67,15 @@ class Typed:
             return f"hidden command {self.hidden}"
         return f"`{entry.line}`"
 
+    def checked_with(self, scene: Scene) -> bool:
+        """Whether this line is the scene's and checked against the scene's ``expect_exit``."""
+        return self.scene_id == scene.id and self.expect is None
+
+
+def _hidden(typed: Typed | None) -> TypeGuard[Typed]:
+    """Whether ``typed`` is a line of a hidden scene."""
+    return typed is not None and bool(typed.hidden)
+
 
 # What ends a hidden scene (see ``narratty.render.script``); the hook logs it too.
 HIDDEN_SCENE_CLEAR = "clear"
@@ -77,24 +87,39 @@ def typed_commands(spec: Spec) -> list[Typed]:
     # The prompt and shell shape the line a `run` with `show` or `max_lines` submits.
     context = Context(editor=False, prompt=spec.terminal.prompt, shell=spec.terminal.shell)
     for scene in spec.scenes:
-        line = ""
-        count = 0
+        lines = _SceneLines(scene)
         for action in scene.actions:
             expect = action.expect_exit if isinstance(action, Run) else None
             for step in action_steps(action, Pacing(speed=1), context):
-                if isinstance(step, Type):
-                    line += step.text
-                elif isinstance(step, Press) and step.key == "Enter":
-                    if line.strip():
-                        count += 1
-                        number = count if scene.hidden else 0
-                        commands.append(Typed(scene.id, line.strip(), expect, hidden=number))
-                    line = ""
-                elif isinstance(step, Ctrl):
-                    line = ""
+                lines.feed(step, expect)
+        commands += lines.typed
         if scene.hidden:
             commands.append(Typed(scene.id, HIDDEN_SCENE_CLEAR, "any", internal=True))
     return commands
+
+
+class _SceneLines:
+    """The lines one scene types and submits with Enter."""
+
+    def __init__(self, scene: Scene) -> None:
+        self._scene = scene
+        self._line = ""
+        self.typed: list[Typed] = []
+
+    def feed(self, step: Step, expect: ExpectExit | None) -> None:
+        """Follow one step of an action whose ``run`` expects ``expect``."""
+        if isinstance(step, Type):
+            self._line += step.text
+        elif isinstance(step, Press) and step.key == "Enter":
+            self._submit(expect)
+        elif isinstance(step, Ctrl):
+            self._line = ""
+
+    def _submit(self, expect: ExpectExit | None) -> None:
+        line, self._line = self._line.strip(), ""
+        if line:
+            number = len(self.typed) + 1 if self._scene.hidden else 0
+            self.typed.append(Typed(self._scene.id, line, expect, hidden=number))
 
 
 def assign(
@@ -125,22 +150,37 @@ def problems(spec: Spec, entries: list[Exit], default: ExpectExit = "success") -
     """
     commands = typed_commands(spec)
     pairs = assign(spec, entries, commands)
-    found = []
-    if default != "any":
-        found += [
-            _failed("before the first scene", f"`{e.line}`", e)
-            for typed, e in pairs
-            if typed is None and _failed_status(e)
-        ]
-    for typed in commands:
-        if typed.expect is not None and not typed.internal:
-            found += _command_problems(typed, [e for t, e in pairs if t is typed])
-    for scene in spec.scenes:
-        scene_pairs = [
-            (t, e) for t, e in pairs if t is not None and t.scene_id == scene.id and t.expect is None
-        ]
-        found += _scene_problems(scene, scene.expect_exit or default, scene_pairs)
-    return found
+    return [
+        *_unassigned_problems(pairs, default),
+        *(problem for typed in commands for problem in _checked_command_problems(typed, pairs)),
+        *(problem for scene in spec.scenes for problem in _checked_scene_problems(scene, pairs, default)),
+    ]
+
+
+def _unassigned_problems(pairs: list[tuple[Typed | None, Exit]], default: ExpectExit) -> list[str]:
+    """Failures before the first typed line (from the shell's start-up, say)."""
+    if default == "any":
+        return []
+    return [
+        _failed("before the first scene", f"`{e.line}`", e)
+        for typed, e in pairs
+        if typed is None and _failed_status(e)
+    ]
+
+
+def _checked_command_problems(typed: Typed, pairs: list[tuple[Typed | None, Exit]]) -> list[str]:
+    """Problems of a line whose ``run`` action has its own ``expect_exit``."""
+    if typed.expect is None or typed.internal:
+        return []
+    return _command_problems(typed, [e for t, e in pairs if t is typed])
+
+
+def _checked_scene_problems(
+    scene: Scene, pairs: list[tuple[Typed | None, Exit]], default: ExpectExit
+) -> list[str]:
+    """Problems of the scene's lines that follow the scene's ``expect_exit``."""
+    scene_pairs = [(t, e) for t, e in pairs if t is not None and t.checked_with(scene)]
+    return _scene_problems(scene, scene.expect_exit or default, scene_pairs)
 
 
 def _failed_status(entry: Exit) -> bool:
@@ -156,7 +196,7 @@ def _missing(spec: Spec, entries: list[Exit]) -> list[str]:
     """The commands the shell did not find, from lines that are not hidden."""
     names = []
     for typed, entry in assign(spec, entries):
-        if entry.status == NOT_FOUND and not (typed is not None and typed.hidden):
+        if entry.status == NOT_FOUND and not _hidden(typed):
             words = [word for word in entry.line.split() if "=" not in word]
             if words and words[0] not in names:
                 names.append(words[0])
@@ -195,13 +235,11 @@ def redact(spec: Spec, log: Path) -> list[Exit]:
     text = log.read_text(encoding="utf-8", errors="replace")
     entries = parse_log(text)
     pairs = assign(spec, entries)
-    hidden = any(typed is not None and typed.hidden for typed, _ in pairs)
+    hidden = any(_hidden(typed) for typed, _ in pairs)
     if not hidden and len(entries) == len(text.splitlines()):
         return entries
     rows = [
-        f"{e.status}\t<hidden: {t.scene_id} #{t.hidden}>"
-        if t is not None and t.hidden
-        else f"{e.status}\t{e.line}"
+        f"{e.status}\t<hidden: {t.scene_id} #{t.hidden}>" if _hidden(t) else f"{e.status}\t{e.line}"
         for t, e in pairs
     ]
     log.write_text("".join(f"{row}\n" for row in rows), encoding="utf-8")
