@@ -12,28 +12,32 @@ SPEC_SUFFIXES = (".narratty.yaml", ".narratty.yml", ".md", ".markdown")
 def complete_spec_path(incomplete: str) -> list[str]:
     """Complete spec files (``*.narratty.yaml``), Markdown docs and directories to descend into."""
     directory, _, prefix = incomplete.rpartition("/")
-    base = directory or "."
-    if incomplete.startswith("/") and not directory:
-        base = "/"
+    absolute = incomplete.startswith("/")
     try:
-        entries = sorted(os.scandir(base), key=lambda entry: entry.name)
+        entries = sorted(os.scandir(directory or ("/" if absolute else ".")), key=lambda entry: entry.name)
     except OSError:
         return []
-    head = f"{directory}/" if directory or incomplete.startswith("/") else ""
-    matches: list[str] = []
-    for entry in entries:
-        name = entry.name
-        if not name.startswith(prefix) or (name.startswith(".") and not prefix.startswith(".")):
-            continue
-        try:
-            is_dir = entry.is_dir()
-        except OSError:  # pragma: no cover - broken symlink race
-            continue
-        if is_dir:
-            matches.append(f"{head}{name}/")
-        elif name.endswith(SPEC_SUFFIXES):
-            matches.append(f"{head}{name}")
-    return matches
+    head = f"{directory}/" if directory or absolute else ""
+    return [f"{head}{name}" for entry in entries if (name := _completion(entry, prefix)) is not None]
+
+
+def _completion(entry: os.DirEntry[str], prefix: str) -> str | None:
+    """``entry``'s name (with ``/`` for a directory) when it completes ``prefix``, else None."""
+    if not _offered(entry.name, prefix):
+        return None
+    try:
+        is_dir = entry.is_dir()
+    except OSError:  # pragma: no cover - broken symlink race
+        return None
+    if is_dir:
+        return f"{entry.name}/"
+    return entry.name if entry.name.endswith(SPEC_SUFFIXES) else None
+
+
+def _offered(name: str, prefix: str) -> bool:
+    """Whether ``name`` starts with ``prefix``; hidden names only when the prefix asks for them."""
+    hidden = name.startswith(".") and not prefix.startswith(".")
+    return name.startswith(prefix) and not hidden
 
 
 def complete_provider(incomplete: str) -> list[str]:

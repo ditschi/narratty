@@ -18,6 +18,8 @@ deterministic actions, sped up.
 than ``timing.run_hold_ms``, so the output is there before the scene goes on.
 """
 
+# aihealth: disable=primitive_obsession -- timing arithmetic: lengths, offsets and indexes are plain ints (ms)
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -47,8 +49,7 @@ def pacing(spec: Spec, scene: Scene) -> Pacing:
 def action_ms(action: Action, pace: Pacing) -> int:
     """Deterministic duration of one action (``wait`` and ``hold: auto`` count as 0)."""
     if isinstance(action, Run):
-        typed = action.run if action.show is None else action.show  # the rest is typed hidden
-        return (len(typed) + 1) * pace.speed + pace.run_hold_ms
+        return _run_ms(action, pace)
     if isinstance(action, TypeCommand):
         return len(action.type_command) * pace.speed
     if isinstance(action, Enter):
@@ -63,6 +64,12 @@ def action_ms(action: Action, pace: Pacing) -> int:
     return 0
 
 
+def _run_ms(action: Run, pace: Pacing) -> int:
+    """Typing the shown command and Enter, then the pause after it."""
+    typed = action.run if action.show is None else action.show  # the rest is typed hidden
+    return (len(typed) + 1) * pace.speed + pace.run_hold_ms
+
+
 # Kept after a measured command's end, so its last output is on screen before going on.
 MEASURED_SETTLE_MS = 300
 
@@ -73,9 +80,10 @@ def run_holds(
     """``(action index, pause)`` for each ``run`` whose measured command outlasts its pause."""
     base = spec.timing.run_hold_ms
     holds = []
-    for index, action in enumerate(scene.actions):
+    runs = [index for index, action in enumerate(scene.actions) if isinstance(action, Run)]
+    for index in runs:
         took = measured.get((scene.id, index))
-        if isinstance(action, Run) and took is not None and took > base:
+        if took is not None and took > base:
             holds.append((index, took + MEASURED_SETTLE_MS))
     return tuple(holds)
 
@@ -154,16 +162,73 @@ def timelapse_layout(sped_ms: int, hold_ms: int, *, narration_after: bool) -> tu
     return 0, max(0, hold_ms - sped_ms)
 
 
-def _before_auto_hold(scene: Scene, pace: Pacing, holds: tuple[tuple[int, int], ...], total: int) -> int:
-    """How long the actions before the scene's ``hold: auto`` take; ``total`` without one."""
-    index = next(
-        (i for i, action in enumerate(scene.actions) if isinstance(action, Hold) and action.hold == "auto"),
-        None,
-    )
-    if index is None:
-        return total
-    before = sum(action_ms(action, pace) for action in scene.actions[:index])
-    return before + sum(hold - pace.run_hold_ms for at, hold in holds if at < index)
+@dataclass(frozen=True)
+class _ScenePlan:
+    """What one scene does and says: its pacing, measured pauses and narration."""
+
+    scene: Scene
+    pace: Pacing
+    holds: tuple[tuple[int, int], ...]
+    audio_ms: int
+    buffer_ms: int
+
+    @property
+    def actions_ms(self) -> int:
+        """How long the scene's actions take, measured pauses included."""
+        actions = sum(action_ms(action, self.pace) for action in self.scene.actions)
+        return actions + sum(hold - self.pace.run_hold_ms for _, hold in self.holds)
+
+    @property
+    def narration_ms(self) -> int:
+        """The narration plus its buffer (0 without narration)."""
+        return self.audio_ms + self.buffer_ms if self.audio_ms else 0
+
+    @property
+    def narration_after(self) -> bool:
+        """True when the narration starts after the actions."""
+        return self.scene.narration_start == "after_actions"
+
+    def before_auto_hold_ms(self) -> int:
+        """How long the actions before the scene's ``hold: auto`` take; all of them without one."""
+        actions = self.scene.actions
+        index = next(
+            (i for i, action in enumerate(actions) if isinstance(action, Hold) and action.hold == "auto"),
+            None,
+        )
+        if index is None:
+            return self.actions_ms
+        before = sum(action_ms(action, self.pace) for action in actions[:index])
+        return before + sum(hold - self.pace.run_hold_ms for at, hold in self.holds if at < index)
+
+    def offset_and_fill(self) -> tuple[int, int]:
+        """When the narration starts in the scene and the pause added for it."""
+        if self.narration_after:
+            return self.actions_ms, self.narration_ms
+        # Up to ``hold: auto`` if there is one: the actions after it wait for the narration.
+        before = self.before_auto_hold_ms()
+        return 0, max(0, self.narration_ms - before) if self.audio_ms else 0
+
+    def timing(self, start_ms: int) -> SceneTiming:
+        """The scene's timing when it starts at ``start_ms``."""
+        scene, actions, holds = self.scene, self.actions_ms, self.holds
+        if scene.hidden:
+            return SceneTiming(scene.id, True, start_ms, actions, 0, 0, 0, run_holds=holds)
+        if scene.timelapse:
+            return SceneTiming(
+                scene.id,
+                False,
+                start_ms,
+                actions,
+                self.audio_ms,
+                0,
+                0,
+                scene.timelapse,
+                self.narration_ms,
+                narration_after=self.narration_after,
+                run_holds=holds,
+            )
+        offset, fill = self.offset_and_fill()
+        return SceneTiming(scene.id, False, start_ms, actions, self.audio_ms, fill, offset, run_holds=holds)
 
 
 def build_timeline(
@@ -174,45 +239,14 @@ def build_timeline(
     ``measured`` maps ``(scene id, action index)`` of a ``run`` to how long its command
     took (see ``narratty.durations``).
     """
-    buffer = spec.timing.narration_buffer_ms
     cursor = spec.timing.lead_in_ms
     timings: list[SceneTiming] = []
     for scene in spec.scenes:
-        pace = pacing(spec, scene)
-        holds = run_holds(spec, scene, measured or {})
-        actions = sum(action_ms(action, pace) for action in scene.actions)
-        actions += sum(hold - pace.run_hold_ms for _, hold in holds)
         audio = audio_ms.get(scene.id, 0) if scene.narration else 0
-        if scene.hidden:
-            timings.append(SceneTiming(scene.id, True, cursor, actions, 0, 0, 0, run_holds=holds))
-            continue
-        if scene.timelapse:
-            hold = audio + buffer if audio else 0
-            after = scene.narration_start == "after_actions"
-            timing = SceneTiming(
-                scene.id,
-                False,
-                cursor,
-                actions,
-                audio,
-                0,
-                0,
-                scene.timelapse,
-                hold,
-                narration_after=after,
-                run_holds=holds,
-            )
-            timings.append(timing)
-            cursor += timing.length_ms
-            continue
-        if scene.narration_start == "after_actions":
-            offset, fill = actions, audio + buffer if audio else 0
-        else:
-            # Up to ``hold: auto`` if there is one: the actions after it wait for the narration.
-            before = _before_auto_hold(scene, pace, holds, actions)
-            offset, fill = 0, max(0, audio + buffer - before) if audio else 0
-        timing = SceneTiming(scene.id, False, cursor, actions, audio, fill, offset, run_holds=holds)
+        holds = run_holds(spec, scene, measured or {})
+        plan = _ScenePlan(scene, pacing(spec, scene), holds, audio, spec.timing.narration_buffer_ms)
+        timing = plan.timing(cursor)
         timings.append(timing)
-        cursor += timing.length_ms
+        cursor += timing.length_ms  # 0 for a hidden scene
     end_card = spec.end_card.duration_ms if spec.end_card.enabled else 0
     return Timeline(tuple(timings), spec.timing.lead_in_ms, spec.timing.tail_ms, end_card)

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from narratty.engine_access import engine_access, engine_socket
+from narratty.engine_access import HostView, engine_access, engine_socket
 from narratty.errors import UsageError
 from narratty.runtime import Runtime
 
@@ -23,35 +23,39 @@ def _podman(stdout: str, code: int = 0) -> Callable[[Sequence[str]], subprocess.
 
 
 def test_docker_socket() -> None:
-    assert engine_socket(Runtime.DOCKER, environ={}) == "/var/run/docker.sock"
+    assert engine_socket(Runtime.DOCKER, HostView(environ={})) == "/var/run/docker.sock"
     rootless = {"DOCKER_HOST": "unix:///run/user/1000/docker.sock"}
-    assert engine_socket(Runtime.DOCKER, environ=rootless) == "/run/user/1000/docker.sock"
+    assert engine_socket(Runtime.DOCKER, HostView(environ=rootless)) == "/run/user/1000/docker.sock"
     with pytest.raises(UsageError, match="local engine socket"):
-        engine_socket(Runtime.DOCKER, environ={"DOCKER_HOST": "tcp://build:2375"})
+        engine_socket(Runtime.DOCKER, HostView(environ={"DOCKER_HOST": "tcp://build:2375"}))
 
 
 def test_podman_socket() -> None:
     run = _podman("/run/user/1000/podman/podman.sock\n")
-    assert engine_socket(Runtime.PODMAN, environ={}, run=run) == "/run/user/1000/podman/podman.sock"
+    assert engine_socket(Runtime.PODMAN, HostView(environ={}, run=run)) == "/run/user/1000/podman/podman.sock"
     host = {"CONTAINER_HOST": "unix:///tmp/p.sock"}
-    assert engine_socket(Runtime.PODMAN, environ=host, run=_podman("", 1)) == "/tmp/p.sock"
+    assert engine_socket(Runtime.PODMAN, HostView(environ=host, run=_podman("", 1))) == "/tmp/p.sock"
     with pytest.raises(UsageError, match="Podman API socket"):
-        engine_socket(Runtime.PODMAN, environ={}, run=_podman("", 1))
+        engine_socket(Runtime.PODMAN, HostView(environ={}, run=_podman("", 1)))
 
 
 def test_docker_joins_the_socket_group(tmp_path: Path) -> None:
     sock = tmp_path / "docker.sock"
     sock.touch()
-    access = engine_access(Runtime.DOCKER, environ={"DOCKER_HOST": f"unix://{sock}"}, platform="linux")
+    access = engine_access(
+        Runtime.DOCKER, HostView(environ={"DOCKER_HOST": f"unix://{sock}"}, platform="linux")
+    )
     assert access.groups == (str(os.stat(sock).st_gid),)
     assert access.volume == f"{sock}:/run/docker.sock"
     assert access.env == {"DOCKER_HOST": "unix:///run/docker.sock"}
-    desktop = engine_access(Runtime.DOCKER, environ={}, platform="darwin")
+    desktop = engine_access(Runtime.DOCKER, HostView(environ={}, platform="darwin"))
     assert (desktop.socket, desktop.groups) == ("/var/run/docker.sock", ("0",))
     with pytest.raises(UsageError, match="cannot use the Docker socket"):
-        engine_access(Runtime.DOCKER, environ={"DOCKER_HOST": f"unix://{tmp_path}/no"}, platform="linux")
+        engine_access(
+            Runtime.DOCKER, HostView(environ={"DOCKER_HOST": f"unix://{tmp_path}/no"}, platform="linux")
+        )
 
 
 def test_rootless_podman_needs_no_group() -> None:
-    access = engine_access(Runtime.PODMAN, environ={}, run=_podman("/run/p.sock"))
+    access = engine_access(Runtime.PODMAN, HostView(environ={}, run=_podman("/run/p.sock")))
     assert access.groups == ()

@@ -4,6 +4,8 @@ Every Kokoro voice shares one ONNX model and one voice pack, stored in
 ``<data>/kokoro``.
 """
 
+# aihealth: disable=primitive_obsession -- implements TtsProvider (voice ids, text) and wraps kokoro-onnx
+
 from __future__ import annotations
 
 import importlib.util

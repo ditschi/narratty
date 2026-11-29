@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
+import functools
+import inspect
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, get_type_hints
 
 import typer
 
@@ -94,27 +99,108 @@ def check_hosts(hosts: list[str] | None) -> tuple[str, ...]:
     return tuple(hosts or ())
 
 
-def sandbox_request(  # noqa: PLR0913 - one parameter per shared option
-    workspace_mode: WorkspaceMode | None,
-    keep_workspace: bool,
-    allow_dirty: bool,
-    network: NetworkMode | None,
-    allow_host: list[str] | None,
-    yes: bool,
-    environment: EnvironmentOptions | None = None,
-) -> SandboxRequest:
-    """The workspace, sandbox and environment options of a command that runs the demo."""
-    from narratty.build import WorkspaceOptions
-    from narratty.container import SandboxRequest
-    from narratty.environment import EnvironmentOptions
+@dataclass(frozen=True)
+class SandboxOptions:
+    """``--workspace-mode``, ``--keep-workspace``, ``--allow-dirty``, ``--network`` and ``--allow-host``."""
 
-    return SandboxRequest(
-        WorkspaceOptions(workspace_mode.value if workspace_mode else None, allow_dirty, keep_workspace),
-        network.value if network else None,
-        check_hosts(allow_host),
-        yes,
-        environment or EnvironmentOptions(),
-    )
+    workspace_mode: WorkspaceMode | None = None
+    keep_workspace: bool = False
+    allow_dirty: bool = False
+    network: NetworkMode | None = None
+    allow_host: list[str] | None = None
+
+    def request(self, yes: bool, environment: EnvironmentOptions | None = None) -> SandboxRequest:
+        """The workspace, sandbox and environment options of a command that runs the demo."""
+        from narratty.build import WorkspaceOptions
+        from narratty.container import SandboxRequest
+        from narratty.environment import EnvironmentOptions
+
+        mode = self.workspace_mode.value if self.workspace_mode else None
+        return SandboxRequest(
+            WorkspaceOptions(mode, self.allow_dirty, self.keep_workspace),
+            self.network.value if self.network else None,
+            check_hosts(self.allow_host),
+            yes,
+            environment or EnvironmentOptions(),
+        )
+
+
+@dataclass(frozen=True)
+class DemoOptions(SandboxOptions):
+    """:class:`SandboxOptions` plus ``--env-image``, ``--no-env``, ``--keep-env`` and ``--rebuild-env``."""
+
+    env_image: str | None = None
+    no_env: bool = False
+    keep_env: bool = False
+    rebuild_env: bool = False
+
+    def demo_request(self, yes: bool) -> SandboxRequest:
+        """The request with the environment these options choose."""
+        from narratty.environment import EnvironmentOptions
+
+        return self.request(
+            yes, EnvironmentOptions(self.no_env, self.env_image, self.keep_env, self.rebuild_env)
+        )
+
+
+DemoOptionsGroup = DemoOptions()
+"""Default of a command's :class:`DemoOptions` parameter, which :func:`with_option_groups` expands."""
+
+_GROUPED_OPTIONS = {
+    "workspace_mode": WorkspaceModeOption,
+    "keep_workspace": KeepWorkspaceOption,
+    "allow_dirty": AllowDirtyOption,
+    "network": NetworkOption,
+    "allow_host": AllowHostOption,
+    "env_image": EnvImageOption,
+    "no_env": NoEnvOption,
+    "keep_env": KeepEnvOption,
+    "rebuild_env": RebuildEnvOption,
+}
+
+
+def _is_group(parameter: inspect.Parameter) -> bool:
+    """Whether ``parameter`` defaults to an option group such as :data:`DemoOptionsGroup`."""
+    return dataclasses.is_dataclass(parameter.default) and not isinstance(parameter.default, type)
+
+
+def _expanded(parameter: inspect.Parameter) -> list[inspect.Parameter]:
+    """``parameter`` itself, or one parameter per option of the group it defaults to."""
+    if not _is_group(parameter):
+        return [parameter]
+    group = type(parameter.default)
+    hints = get_type_hints(group)
+    return [
+        inspect.Parameter(
+            field.name, parameter.kind, default=_GROUPED_OPTIONS[field.name], annotation=hints[field.name]
+        )
+        for field in dataclasses.fields(group)
+    ]
+
+
+def with_option_groups(command: Callable[..., None]) -> Callable[..., None]:
+    """Let ``command`` take shared options as one dataclass parameter, such as ``DemoOptions``.
+
+    Typer sees the group's options in place of the parameter (same names, order and help as
+    when they are declared one by one); ``command`` gets them packed into the dataclass.
+    """
+    signature = inspect.signature(command, eval_str=True)
+    groups = {p.name: type(p.default) for p in signature.parameters.values() if _is_group(p)}
+    parameters = [new for old in signature.parameters.values() for new in _expanded(old)]
+
+    @functools.wraps(command)
+    def wrapper(**kwargs: Any) -> None:
+        for name, group in groups.items():
+            kwargs[name] = group(
+                **{field.name: kwargs.pop(field.name) for field in dataclasses.fields(group)}
+            )
+        command(**kwargs)
+
+    wrapper.__signature__ = signature.replace(parameters=parameters)  # type: ignore[attr-defined]
+    wrapper.__annotations__ = {p.name: p.annotation for p in parameters} | {
+        "return": signature.return_annotation
+    }
+    return wrapper
 
 
 EndCardOption = typer.Option(

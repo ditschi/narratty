@@ -21,12 +21,14 @@ import subprocess
 import termios
 import time
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from narratty.errors import RenderError
 from narratty.render.pauses import SETTLE_MS, STILL_MS
+from narratty.render.screen import ESCAPE as ESCAPE
+from narratty.render.screen import ScreenText as ScreenText
 from narratty.render.script import (
     Ctrl,
     Cue,
@@ -41,6 +43,7 @@ from narratty.render.script import (
     WaitScreen,
 )
 from narratty.render.shell_hooks import SHELL_ARGV
+from narratty.render.waits import TimedOutWait as TimedOutWait
 from narratty.spec.model import Terminal
 from narratty.timeline import timelapse_layout
 
@@ -86,85 +89,29 @@ _POLL = 0.1
 # A command not seen running this long after its Enter counts as done (it was quick).
 _START_GRACE = 0.2
 
-_CLEAR = re.compile(r"\x1b\[2J|\x1bc")
-ESCAPE = re.compile(
-    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[()*+].|\x1b[@-Z\\-_]|\x1b."
-)
 
+@dataclass(frozen=True)
+class Shell:
+    """The shell to record: its command line, directory and environment, its prompt, and
+    the size of its pseudo-terminal."""
 
-_ERASE_LINE = re.compile(r"\x1b\[0?K")
-
-
-@dataclass
-class ScreenText:
-    """The printed text since the last clear, without escape sequences.
-
-    Close enough to the screen for ``wait`` patterns on command output: a carriage
-    return moves to the start of the line, and what follows overwrites it (zsh redraws
-    its prompt that way); erase to the end of the line is followed. Other cursor
-    movement inside full-screen programs is not modelled.
-    """
-
+    argv: Sequence[str]
+    cols: int
     rows: int
-    lines: list[str] = field(default_factory=lambda: [""])
-    column: int = 0
-
-    def feed(self, data: str) -> None:
-        """Add printed output."""
-        cleared = list(_CLEAR.finditer(data))
-        if cleared:
-            self.lines, self.column = [""], 0
-            data = data[cleared[-1].end() :]
-        position = 0
-        for escape in ESCAPE.finditer(data):
-            self._text(data[position : escape.start()])
-            if _ERASE_LINE.fullmatch(escape.group()):
-                self.lines[-1] = self.lines[-1][: self.column]
-            position = escape.end()
-        self._text(data[position:])
-        del self.lines[: -self.rows]
-
-    def _text(self, text: str) -> None:
-        for char in text:
-            if char == "\n":
-                self.lines.append("")
-                self.column = 0
-            elif char == "\r":
-                self.column = 0
-            elif char == "\b":
-                self.column = max(0, self.column - 1)
-            elif char >= " " or char == "\t":
-                line = self.lines[-1]
-                if self.column == len(line):  # the usual case: appending
-                    self.lines[-1] = line + char
-                else:
-                    line = line.ljust(self.column)
-                    self.lines[-1] = line[: self.column] + char + line[self.column + 1 :]
-                self.column += 1
-
-    @property
-    def text(self) -> str:
-        """The visible lines."""
-        return "\n".join(self.lines)
+    cwd: Path
+    env: Mapping[str, str]
+    prompt: str = "$ "
 
 
 class Recorder:
     """A shell in a pseudo-terminal whose output is recorded as asciicast events."""
 
     def __init__(
-        self,
-        argv: Sequence[str],
-        *,
-        cols: int,
-        rows: int,
-        cwd: Path,
-        env: Mapping[str, str],
-        clock: Callable[[], float] = time.monotonic,
-        fast: bool = False,
-        prompt: str = "$ ",
+        self, shell: Shell, *, clock: Callable[[], float] = time.monotonic, fast: bool = False
     ) -> None:
+        argv, cols, rows = shell.argv, shell.cols, shell.rows
         self.cols, self.rows = cols, rows
-        self.prompt = prompt.rstrip()
+        self.prompt = shell.prompt.rstrip()
         self.fast = fast
         self._scene_fast = fast  # the current scene's own choice wins
         self.events: list[tuple[float, str, str]] = []
@@ -198,8 +145,8 @@ class Recorder:
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
-                cwd=cwd,
-                env=dict(env),
+                cwd=shell.cwd,
+                env=dict(shell.env),
                 start_new_session=True,
                 preexec_fn=_take_terminal,  # noqa: PLW1509  # no threads run at this point
             )
@@ -277,7 +224,8 @@ class Recorder:
         now, running = self._clock(), self.running_command(children=True)
         pending = []
         for index, started, seen in self._pending:
-            if not running and (seen or now - started >= _START_GRACE):
+            done = seen or now - started >= _START_GRACE  # never seen running: it was quick
+            if done and not running:
                 self.took[index] = now - started if seen else 0.0  # never seen running: quick
             else:
                 pending.append((index, started, seen or running))
@@ -329,21 +277,16 @@ class Recorder:
     def run(self, step: Step) -> None:
         """Perform one script step."""
         match step:
-            case Type(text, speed):
-                self._typed += text
-                self._keys(list(text), speed)
-            case Press(key, speed, count):
-                self._press(key, speed, count or 1)
-            case Ctrl(char):
-                self._typed = ""
-                self._pending = []  # stopped by hand: how long it ran says nothing
-                self._keys([ctrl_char(char)], 0)
-            case Sleep(ms) if self._may_skip(ms):
-                self._pause(ms / 1000)
-            case Sleep(ms):
-                self.pump(ms / 1000)
-            case WaitScreen(pattern, timeout_ms, line, fail):
-                self._wait(pattern, timeout_ms, line=line, fail=fail)
+            case Type():
+                self._type(step)
+            case Press():
+                self._press(step)
+            case Ctrl():
+                self._ctrl(step)
+            case Sleep():
+                self._sleep(step)
+            case WaitScreen():
+                self._wait(step)
             case Hide():
                 self.hide()
             case Show():
@@ -351,23 +294,40 @@ class Recorder:
             case Mark() | TimelapseEnd() | Cue():
                 self._section(step)
 
+    def _type(self, step: Type) -> None:
+        self._typed += step.text
+        self._keys(step)
+
+    def _ctrl(self, step: Ctrl) -> None:
+        self._typed = ""
+        self._pending = []  # stopped by hand: how long it ran says nothing
+        self.send(ctrl_char(step.char))
+        self.pump(0)
+
+    def _sleep(self, step: Sleep) -> None:
+        if self._may_skip(step):
+            self._pause(step)
+        else:
+            self.pump(step.ms / 1000)
+
     def _section(self, step: Mark | TimelapseEnd | Cue) -> None:
         """Scene starts, timelapse ends and cues: remember when they happened."""
         match step:
-            case Mark(scene_id, hidden, timelapse, fast):
-                self.scene = scene_id
-                self._scene_fast = self.fast if fast is None else fast
-                if scene_id is not None and not hidden:
-                    self._start_scene(scene_id, timelapse)
+            case Mark():
+                self._start_scene(step)
             case TimelapseEnd():
                 self._end_timelapse(step)
             case Cue(label):
                 self.cues[label] = self.now()
 
-    def _start_scene(self, scene_id: str, timelapse: float | None) -> None:
-        self.mark(scene_id)
-        if timelapse:
-            self.speed_up(timelapse)
+    def _start_scene(self, start: Mark) -> None:
+        """A section starts with its own ``fast``; a visible scene gets a marker, a timelapse sped-up time."""
+        self.scene = start.scene_id
+        self._scene_fast = self.fast if start.fast is None else start.fast
+        if start.scene_id is not None and not start.hidden:
+            self.mark(start.scene_id)
+            if start.timelapse:
+                self.speed_up(start.timelapse)
 
     def _end_timelapse(self, end: TimelapseEnd) -> None:
         """Back to real time; hold the last frame until the scene's narration is done."""
@@ -377,18 +337,19 @@ class Recorder:
         self.narration_offsets[end.scene_id] = offset / 1000
         self.pump(freeze / 1000)
 
-    def _may_skip(self, ms: int) -> bool:
+    def _may_skip(self, step: Sleep) -> bool:
         """Whether a pause may end early: fast (here), shown, long, outside timelapse scenes."""
-        return self._scene_fast and self._hidden_since is None and self._fast is None and ms > SETTLE_MS
+        shown_at_speed = self._hidden_since is None and self._fast is None
+        return self._scene_fast and shown_at_speed and step.ms > SETTLE_MS
 
-    def _pause(self, seconds: float) -> None:
+    def _pause(self, step: Sleep) -> None:
         """Pause, but skip the rest once the screen is still.
 
         Still means: no output for ``STILL_MS`` and no command running (see
         :meth:`running_command`).
         """
         start = self._clock()
-        end, still = start + seconds, STILL_MS / 1000
+        end, still = start + step.ms / 1000, STILL_MS / 1000
         while True:
             now = self._clock()
             ready = max(self._last_output, start) + still
@@ -432,40 +393,46 @@ class Recorder:
                     return True
         return False
 
-    def _keys(self, keys: Sequence[str], speed_ms: int) -> None:
+    def _keys(self, step: Type | Press) -> None:
+        """Send the step's keystrokes (its text, or its key ``count`` times), ``speed_ms`` apart."""
+        keys = list(step.text) if isinstance(step, Type) else [KEYS[step.key]] * (step.count or 1)
         for key in keys:
             self.send(key)
-            self.pump(speed_ms / 1000)
+            self.pump(step.speed_ms / 1000)
 
-    def _press(self, key: str, speed_ms: int, count: int) -> None:
-        """Press ``key``; for Enter, note the line it submits and where its output starts."""
-        if key != "Enter":
-            self._keys([KEYS[key]] * count, speed_ms)
+    def _press(self, step: Press) -> None:
+        """Press the key; for Enter, note the line it submits and where its output starts."""
+        if step.key != "Enter":
+            self._keys(step)
             return
-        for _ in range(count):
+        once = replace(step, count=1)
+        for _ in range(step.count or 1):
             self.enters.append((self._typed.strip(), self._raw_length))
             self._entered = len(self.raw)
             self._typed = ""
             self._pending.append((len(self.took), self._clock(), False))
             self.took.append(None)
-            self._keys([KEYS[key]], speed_ms)
+            self._keys(once)
 
-    def _wait(self, pattern: str, timeout_ms: int, *, line: bool = False, fail: str | None = None) -> None:
-        regex, failed = re.compile(pattern), re.compile(fail) if fail else None
+    def _wait(self, step: WaitScreen) -> None:
+        pattern, timeout_ms, line = step.pattern, step.timeout_ms, step.line
+        regex, failed = re.compile(pattern), re.compile(step.fail) if step.fail else None
 
         def matches() -> bool:
             text = self.screen.lines[-1] if line else self.screen.text
-            if regex.search(text) or (failed and failed.search(text)):
+            failure = failed.search(text) if failed else None
+            if regex.search(text) or failure:
                 return True
             return line and self._prompt_was_back()
 
         found = self.pump(timeout_ms / 1000, matches)
         if found and line:
             self.prompts.append(self._raw_length)
-        if failed and (error := failed.search(self.screen.text)) and not regex.search(self.screen.text):
+        error = failed.search(self.screen.text) if failed else None
+        if error and not regex.search(self.screen.text):
             raise RenderError(error.group(1).strip(), scene=self.scene)
         if not found:
-            raise wait_timeout(timeout_ms, None if line else pattern, self.scene)
+            raise TimedOutWait(timeout_ms, None if line else pattern, self.scene).error()
 
     def _prompt_was_back(self) -> bool:
         """Whether a line printed since the last Enter started with the prompt and the
@@ -477,28 +444,6 @@ class Recorder:
             row.removesuffix("\r").rsplit("\r", 1)[-1] for row in text.split("\n")[1:-1]
         ]  # not the typed line, not the last
         return any(row.startswith(self.prompt) for row in rows)
-
-
-PATTERN_HINT = "Check the pattern against the command's output, or raise wait.timeout_ms."
-
-
-def wait_timeout(timeout_ms: int, pattern: str | None, scene: str | None) -> RenderError:
-    """The error for a ``wait`` that timed out; ``pattern`` None: it waited for the prompt."""
-    where = f" in scene {scene!r}" if scene else ""
-    if pattern is None:
-        return RenderError(
-            f"timed out after {timeout_ms} ms{where} waiting for the prompt to come back",
-            hint="The command may still run (a server, a pager, a question for input): stop it "
-            "with `C-c`, send it to the background with its output redirected, or raise "
-            "wait.timeout_ms. Late output from a background job hides the prompt: redirect it "
-            "(`server > server.log &`).",
-            scene=scene,
-        )
-    return RenderError(
-        f"timed out after {timeout_ms} ms{where} waiting for the screen to match /{pattern}/",
-        hint=PATTERN_HINT,
-        scene=scene,
-    )
 
 
 def _take_terminal() -> None:
@@ -521,17 +466,20 @@ class Recording:
     """Each line submitted with Enter and how long its command ran (None: not seen to end)."""
 
 
+@dataclass(frozen=True)
+class ShellSetup:
+    """Where the recorded shell starts: its directory and environment, and which shell
+    (a key of ``SHELL_ARGV``; default: ``terminal.shell``)."""
+
+    cwd: Path
+    env: Mapping[str, str]
+    shell: str | None = None
+
+
 def record(
-    steps: Sequence[Step],
-    *,
-    terminal: Terminal,
-    cwd: Path,
-    env: Mapping[str, str],
-    title: str,
-    fast: bool = False,
-    shell: str | None = None,
+    steps: Sequence[Step], *, terminal: Terminal, setup: ShellSetup, title: str, fast: bool = False
 ) -> Recording:
-    """Run ``steps`` in ``shell`` (default: ``terminal.shell``) inside ``cwd``; returns the asciicast.
+    """Run ``steps`` in the shell ``setup`` describes; returns the asciicast.
 
     ``fast`` skips the rest of a pause longer than ``SETTLE_MS`` once the output has been
     quiet for ``STILL_MS``; the recording's clock moves on as if it had waited.
@@ -539,16 +487,9 @@ def record(
     from narratty.render.outputs import captured
 
     cols, rows = terminal_size(terminal)
-    shell_env = {**env, "TERM": "xterm-256color", "COLUMNS": str(cols), "LINES": str(rows)}
-    recorder = Recorder(
-        SHELL_ARGV[shell or terminal.shell],
-        cols=cols,
-        rows=rows,
-        cwd=cwd,
-        env=shell_env,
-        fast=fast,
-        prompt=terminal.prompt,
-    )
+    shell_env = {**setup.env, "TERM": "xterm-256color", "COLUMNS": str(cols), "LINES": str(rows)}
+    argv = SHELL_ARGV[setup.shell or terminal.shell]
+    recorder = Recorder(Shell(argv, cols, rows, setup.cwd, shell_env, terminal.prompt), fast=fast)
     try:
         for step in steps:
             recorder.run(step)

@@ -78,11 +78,11 @@ def test_tts_offline_without_voice(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 def test_tts_prints_clip_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _install_piper_voice(tmp_path / "data")
 
-    def fake_synthesize(self: object, text: str, voice: str, out: Path, options: object) -> None:
+    def fake_synthesize(text: str, voice: str, out: Path, options: object) -> None:
         write_tone(out, 750)
 
     monkeypatch.setattr("narratty.tts.piper.find_piper", lambda: ["piper"])
-    monkeypatch.setattr("narratty.tts.piper.PiperProvider.synthesize", fake_synthesize)
+    monkeypatch.setattr("narratty.tts.piper.PiperProvider.synthesize", staticmethod(fake_synthesize))
     spec = tmp_path / "demo.narratty.yaml"
     spec.write_text(
         "tts: {provider: piper}\nscenes:\n  - id: intro\n    narration: Hi there.\n", encoding="utf-8"
@@ -100,12 +100,12 @@ def test_tts_prints_clip_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_scene_cache_can_be_inspected_and_pruned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from narratty.render.scene_cache import SceneCache
+    from narratty.render.scene_cache import SceneCache, ScenePositions
 
     monkeypatch.setenv("NARRATTY_CACHE_DIR", str(tmp_path / "cache"))
     video = tmp_path / "video.mp4"
     video.write_bytes(b"video")
-    SceneCache(tmp_path / "cache").put({"first": "key"}, video, {"first": 0}, 1000)
+    SceneCache(tmp_path / "cache").put({"first": "key"}, video, ScenePositions({"first": 0}, 1000))
     (tmp_path / "cache" / "scenes" / "videos" / "crashed.mp4.part").write_bytes(b"x")
     info = runner.invoke(app, ["cache", "info"])
     assert "1 scene entries, 1 recordings, 1 interrupted writes" in plain(info.output)

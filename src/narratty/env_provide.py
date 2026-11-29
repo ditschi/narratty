@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -12,11 +13,11 @@ from narratty import env_compose, env_container, env_image
 from narratty.env_compose import start_compose
 from narratty.env_container import attach
 from narratty.environment import (
-    Engine,
-    Log,
+    EngineClient,
+    ImageRun,
+    Launch,
     Mounts,
     Session,
-    _engine,
     add_toolkit,
     agent_dir,
     home_for,
@@ -38,71 +39,85 @@ def grants(environment: Environment) -> list[str]:
     ]
 
 
+@dataclass(frozen=True)
+class Provision:
+    """Where the environment serves the demo, and what it gets from narratty.
+
+    ``sandbox`` holds the (already approved) rules. ``narratty_image`` supplies the
+    agent (``with_agent``) and the allowlist forwarders.
+    """
+
+    spec_dir: Path
+    sandbox: Sandbox
+    workspace: PreparedWorkspace
+    narratty_image: str
+    with_agent: bool
+    launch: Launch = field(default_factory=Launch)
+
+    def agent(self, client: EngineClient, architecture: str) -> Path | None:
+        """The agent to mount for ``architecture``; None without one."""
+        from narratty.paths import cache_dir
+
+        if not self.with_agent:
+            return None
+        return agent_dir(client, self.narratty_image, architecture, cache=cache_dir())
+
+
 @contextmanager
 def provide(
-    environment: Environment,
-    spec: Spec,
-    *,
-    spec_dir: Path,
-    sandbox: Sandbox,
-    workspace: PreparedWorkspace,
-    engine: str,
-    narratty_image: str,
-    with_agent: bool,
-    keep: bool = False,
-    rebuild: bool = False,
-    labels: dict[str, str] | None = None,
-    name: str | None = None,
-    run: Engine = _engine,
-    log: Log | None = None,
+    environment: Environment, spec: Spec, *, provision: Provision, client: EngineClient
 ) -> Iterator[Session]:
-    """Start ``environment`` for ``spec`` under the (already approved) ``sandbox`` rules.
-
-    ``narratty_image`` supplies the agent (``with_agent``) and the allowlist forwarders.
-    ``labels`` and ``name`` mark an environment kept for later runs (``env up``).
-    """
-    from narratty.paths import cache_dir
-    from narratty.sandbox import ContainerAccess, allowlist_network, container_access
-
-    def agent_for(architecture: str) -> Path | None:
-        if not with_agent:
-            return None
-        return agent_dir(engine, narratty_image, architecture, cache=cache_dir(), run=run)
-
+    """Start ``environment`` for ``spec`` as ``provision`` says."""
+    agent_for = partial(provision.agent, client)
     if environment.container is not None:
-        with attach(environment, engine=engine, agent_for=agent_for, run=run, log=log) as session:
+        with attach(environment, client, agent_for) as session:
             yield session
         return
     if environment.compose is not None:
-        env = {**sandbox.env, **environment.env}
-        mounts = Mounts(ContainerAccess(env=env), labels=dict(labels or {}))
-        with start_compose(
-            environment, spec_dir=spec_dir, workspace=workspace, engine=engine, mounts=mounts,
-            agent_for=agent_for, name=name, keep=keep, rebuild=rebuild, run=run, log=log,
-        ) as session:  # fmt: skip
+        with start_compose(environment, provision, client, agent_for) as session:
             yield session
         return
-    image = prepare_image(environment, spec_dir=spec_dir, engine=engine, rebuild=rebuild, run=run, log=log)
+    with _start_image(_image_run(environment, spec, provision, client), provision, client) as session:
+        yield session
+
+
+def _image_run(
+    environment: Environment,
+    spec: Spec,
+    provision: Provision,
+    client: EngineClient,
+) -> ImageRun:
+    """The image (with packages and setup) and what goes into its container."""
+    from narratty.paths import cache_dir
+    from narratty.sandbox import ContainerHome, container_access
+
+    image = prepare_image(environment, client, rebuild=provision.launch.rebuild)
     access = container_access(
-        sandbox,
-        spec_dir=spec_dir,
+        provision.sandbox,
+        spec_dir=provision.spec_dir,
         caches=spec.workspace.caches,
         cache_root=cache_dir(),
-        home=home_for(environment, image),
+        home=ContainerHome(home_for(environment, image)),
     )
     access.env.update(environment.env)
-    mounts = Mounts(access, agent=agent_for(image.architecture), labels=dict(labels or {}))
-    add_toolkit(environment, image, mounts, engine=engine, run=run, log=log)
-    launch = partial(
-        start, environment, image, engine=engine, shell=spec.terminal.shell, workspace=workspace,
-        mounts=mounts, name=name, keep=keep, run=run, log=log,
-    )  # fmt: skip
+    labels = dict(provision.launch.labels or {})
+    mounts = Mounts(access, agent=provision.agent(client, image.architecture), labels=labels)
+    add_toolkit(environment, image, mounts, client)
+    return ImageRun(environment, image, spec.terminal.shell, provision.workspace, mounts, access.network)
+
+
+@contextmanager
+def _start_image(plan: ImageRun, provision: Provision, client: EngineClient) -> Iterator[Session]:
+    """Start the image environment, behind the allowlist network when the sandbox has one."""
+    from narratty.sandbox import allowlist_network
+
+    sandbox = provision.sandbox
     if sandbox.network != "allowlist":
-        with launch(network=access.network) as session:
+        with start(plan, client, provision.launch) as session:
             yield session
         return
     with (
-        allowlist_network(engine, narratty_image, sandbox.allow_hosts) as network,
-        launch(network=network) as session,
+        allowlist_network(client, provision.narratty_image, sandbox.allow_hosts) as network,
+        start(replace(plan, network=network), client, provision.launch) as session,
     ):
         yield session

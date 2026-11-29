@@ -8,7 +8,15 @@ from pathlib import Path
 import pytest
 
 from narratty.render.script import HelperPlacement
-from narratty.render.tape import FONT_FAMILY, VHS_SHELLS, generate_tape, prompt_setup, quote_chunks, vhs_theme
+from narratty.render.tape import (
+    FONT_FAMILY,
+    VHS_SHELLS,
+    TapeOptions,
+    generate_tape,
+    prompt_setup,
+    quote_chunks,
+    vhs_theme,
+)
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
 
@@ -137,8 +145,7 @@ def test_replayed_scenes_run_without_recording_or_markers() -> None:
         spec,
         build_timeline(spec, {"intro": 2000}),
         Path("/out/v.mp4"),
-        marks=Path("/w/marks"),
-        replay_scenes=frozenset({"intro"}),
+        TapeOptions(marks=Path("/w/marks"), replay_scenes=frozenset({"intro"})),
     )
     replay = tape.text.split("# scene: setup (hidden)", 1)[1].split("# cue: end", 1)[0]
     assert 'Type@40ms "make build"' in replay
@@ -153,7 +160,9 @@ def test_replay_does_not_show_nested_hidden_steps() -> None:
         "scenes:\n  - id: a\n    actions: [{diff: true}]\n  - id: b\n    actions: [{run: pwd}]\n",
         Path("t.narratty.yaml"),
     )
-    tape = build_tape(spec, build_timeline(spec, {}), Path("/out/v.mp4"), replay_scenes=frozenset({"a"}))
+    tape = build_tape(
+        spec, build_timeline(spec, {}), Path("/out/v.mp4"), TapeOptions(replay_scenes=frozenset({"a"}))
+    )
     replay = tape.text.split("\n\n", 2)[2].split("# scene: b", 1)[0]
     assert replay.count("Hide") == 1
     assert replay.count("Show") == 1
@@ -161,7 +170,9 @@ def test_replay_does_not_show_nested_hidden_steps() -> None:
 
 def _card_tape(end_card: str, python: str = "/opt/py 3/bin/python") -> str:
     spec = parse_spec(SPEC + f"end_card: {end_card}\n", Path("t.narratty.yaml"))
-    return generate_tape(spec, build_timeline(spec, {"intro": 2000}), Path("/out/v.mp4"), python=python)
+    return generate_tape(
+        spec, build_timeline(spec, {"intro": 2000}), Path("/out/v.mp4"), TapeOptions(python=python)
+    )
 
 
 def test_end_card_is_drawn_hidden_and_then_held() -> None:
@@ -196,7 +207,7 @@ scenes:
         Path("t.narratty.yaml"),
     )
     timeline = build_timeline(spec, {})
-    tape = generate_tape(spec, timeline, Path("/out/v.mp4"), marks=Path("/w/marks"))
+    tape = generate_tape(spec, timeline, Path("/out/v.mp4"), TapeOptions(marks=Path("/w/marks")))
     assert "# scene: pull (timelapse ×8)" in tape
     assert 'Screenshot "/w/marks/scene-pull.png"' in tape
     assert 'Screenshot "/w/marks/end-pull.png"' in tape
@@ -250,7 +261,7 @@ def test_a_scene_overrides_fast(fast: bool, slow: str, quick: str, shortened: li
 
     spec = parse_spec(FAST_SCENES.format(slow=slow, quick=quick), Path("t.narratty.yaml"))
     timeline = build_timeline(spec, {"slow": 3000, "quick": 3000})
-    tape = build_tape(spec, timeline, Path("/out/v.mp4"), fast=fast)
+    tape = build_tape(spec, timeline, Path("/out/v.mp4"), TapeOptions(fast=fast))
     assert [pause.scene_id for pause in tape.pauses] == shortened
     assert ("Set CursorBlink false" in tape.text) == bool(shortened)
 
@@ -274,7 +285,9 @@ def _terminal_tape(shell: str, layout: str, placement: HelperPlacement) -> str:
     terminal = f"terminal: {{shell: {shell}, layout: {layout}}}\n"
     text = f"meta: {{title: Demo}}\n{terminal}scenes: [{{id: a, narration: Hi.}}]\n"
     spec = parse_spec(text, Path("t.narratty.yaml"))
-    return generate_tape(spec, build_timeline(spec, {"a": 1000}), Path("/out/v.mp4"), placement=placement)
+    return generate_tape(
+        spec, build_timeline(spec, {"a": 1000}), Path("/out/v.mp4"), TapeOptions(placement=placement)
+    )
 
 
 @pytest.mark.parametrize("shell", ["bash", "zsh", "fish", "sh"])

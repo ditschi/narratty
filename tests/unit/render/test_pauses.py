@@ -4,23 +4,26 @@ from __future__ import annotations
 
 import os
 import tty
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
 from narratty.errors import RenderError
+from narratty.render.media import LogLine, MediaInfo
 from narratty.render.pauses import (
     SETTLE_MS,
     Insert,
     JobWatch,
     Pause,
+    Recorded,
+    Stills,
     command_keyword,
     pause_ends_ms,
     plan_stills,
     running_command,
-    shift_positions,
 )
-from narratty.render.tape import build_tape
+from narratty.render.tape import Tape, TapeOptions, build_tape
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
 
@@ -37,10 +40,19 @@ scenes:
 """
 
 
-def _tape(fast: bool) -> tuple[str, tuple[str, ...], tuple[Pause, ...]]:
+def _tape(fast: bool) -> Tape:
     spec = parse_spec(SPEC, Path("t.narratty.yaml"))
-    tape = build_tape(spec, build_timeline(spec, {"intro": 4000}), Path("/out/v.mp4"), fast=fast)
-    return tape.text, tape.commands, tape.pauses
+    return build_tape(spec, build_timeline(spec, {"intro": 4000}), Path("/out/v.mp4"), TapeOptions(fast=fast))
+
+
+def _sleeps_ms(text: str) -> list[int]:
+    """The lengths of the tape's ``Sleep`` commands."""
+    return [int(line[6:-2]) for line in text.splitlines() if line.startswith("Sleep")]
+
+
+def _commands(text: str) -> list[str]:
+    """The tape's command lines (no blank lines, no comments)."""
+    return [line for line in text.splitlines() if line and not line.startswith("#")]
 
 
 @pytest.mark.parametrize(
@@ -52,33 +64,36 @@ def test_command_keyword_is_what_vhs_prints(line: str, keyword: str) -> None:
 
 
 def test_slow_tape_is_unchanged() -> None:
-    text, _, pauses = _tape(fast=False)
-    assert pauses == ()
-    assert "CursorBlink" not in text
+    tape = _tape(fast=False)
+    assert tape.pauses == ()
+    assert "CursorBlink" not in tape.text
 
 
 def test_fast_tape_shortens_visible_pauses_only() -> None:
-    slow, _, _ = _tape(fast=False)
-    text, commands, pauses = _tape(fast=True)
-    assert "Set CursorBlink false" in text, "a repeated frame must not stop a blinking cursor"
-    assert "Sleep 5000ms" in text, "hidden pauses cost no video time and stay"
-    assert "Sleep 800ms" in text, "short pauses stay"
-    assert "Sleep 300ms" in text
-    long_sleeps = [
-        line for line in slow.splitlines() if line.startswith("Sleep") and int(line[6:-2]) > SETTLE_MS
-    ]
-    planned = sorted(int(line[6:-2]) for line in long_sleeps if line != "Sleep 5000ms")
-    assert sorted(p.planned_ms for p in pauses) == planned
-    assert [p.scene_id for p in pauses] == ["intro", "intro"], "the tail belongs to the last scene"
-    lines = [line for line in text.splitlines() if line and not line.startswith("#")]
-    assert len(lines) == len(commands)
-    for pause in pauses:
-        assert lines[pause.command] == f"Sleep {SETTLE_MS}ms"
-        assert lines[pause.scene_command] == 'Type@40ms "ls"'
+    slow, tape = _tape(fast=False), _tape(fast=True)
+    assert "Set CursorBlink false" in tape.text, "a repeated frame must not stop a blinking cursor"
+    assert "Sleep 5000ms" in tape.text, "hidden pauses cost no video time and stay"
+    assert "Sleep 800ms" in tape.text, "short pauses stay"
+    assert "Sleep 300ms" in tape.text
+    planned = sorted(ms for ms in _sleeps_ms(slow.text) if ms > SETTLE_MS and ms != 5000)
+    assert sorted(p.planned_ms for p in tape.pauses) == planned
+    assert [p.scene_id for p in tape.pauses] == ["intro", "intro"], "the tail belongs to the last scene"
 
 
-def _printed(commands: tuple[str, ...], stamps: list[float]) -> list[tuple[float, str]]:
-    return [(stamp, f"{keyword} x") for stamp, keyword in zip(stamps, commands, strict=False)]
+def test_fast_tape_knows_where_its_pauses_and_scenes_are() -> None:
+    tape = _tape(fast=True)
+    lines = _commands(tape.text)
+    assert len(lines) == len(tape.commands)
+    assert {lines[pause.command] for pause in tape.pauses} == {f"Sleep {SETTLE_MS}ms"}
+    assert {lines[pause.scene_command] for pause in tape.pauses} == {'Type@40ms "ls"'}
+
+
+def _printed(commands: tuple[str, ...], stamps: list[float]) -> list[LogLine]:
+    return [LogLine(stamp, f"{keyword} x") for stamp, keyword in zip(stamps, commands, strict=False)]
+
+
+def _recorded(log: list[LogLine], video_ms: int, *freezes: tuple[int, int | None]) -> Recorded:
+    return Recorded(log, MediaInfo(video_ms, has_video=True, has_audio=False, frame_rate=25.0), freezes)
 
 
 def test_pause_ends_skip_hidden_time_and_scale_to_the_video() -> None:
@@ -97,59 +112,87 @@ def test_pause_ends_skip_hidden_time_and_scale_to_the_video() -> None:
         "Sleep",
     )
     stamps = [0.0, 0.1, 0.2, 0.3, 5.0, 5.0, 6.0, 7.0, 8.0, 8.5, 20.0, 21.0]
-    printed = [*_printed(commands, stamps), (22.0, "Creating v.mp4...")]
-    pauses = [Pause(6, 3000, "a"), Pause(11, 2000, None)]
+    printed = [*_printed(commands, stamps), LogLine(22.0, "Creating v.mp4...")]
+    tape = Tape("", commands, (Pause(6, 3000, "a"), Pause(11, 2000, None)))
     # Visible: 5.0 → 8.0 (3 s) and 20.0 → 22.0 (2 s); the video is 10 % longer.
-    assert pause_ends_ms(commands, pauses, printed, 5500) == [2200, 5500]
+    assert pause_ends_ms(tape, _recorded(printed, 5500)) == [2200, 5500]
 
 
 def test_pause_ends_need_vhs_to_print_the_tape_commands() -> None:
     with pytest.raises(RenderError, match="progress"):
-        pause_ends_ms(("Hide", "Type"), [], [(0.0, "Hide"), (0.1, "Sleep 1s")], 1000)
+        pause_ends_ms(
+            Tape("", ("Hide", "Type"), ()), _recorded(_printed(("Hide", "Sleep"), [0.0, 0.1]), 1000)
+        )
+
+
+def _stills_tape(*pauses: Pause) -> tuple[Tape, list[LogLine]]:
+    """A tape whose pauses end 2 s and 7 s into the recording (``Sleep`` 9 and 11 at 25 fps)."""
+    commands = ("Output", "Type", "Sleep", "Type", "Sleep", "Type")
+    return Tape("", commands, pauses), _printed(commands, [0.0, 0.0, 1.0, 2.0, 5.0, 7.0])
 
 
 def test_plan_stills_repeats_a_frame_of_each_still_pause() -> None:
-    pauses = [Pause(5, 4000, "a"), Pause(9, 3000, "b")]
-    freezes = [(500, 2000), (2600, 4100), (6000, None)]
-    inserts, moving = plan_stills(pauses, [2000, 7000], freezes, 25.0)
-    assert moving == []
-    assert inserts == [Insert(43, 75), Insert(168, 50)]
+    tape, log = _stills_tape(Pause(2, 4000, "a"), Pause(4, 3000, "b"))
+    stills = plan_stills(tape, _recorded(log, 7000, (500, 2000), (2600, 4100), (6000, None)))
+    assert stills.moving == ()
+    assert stills.inserts == (Insert(43, 75), Insert(168, 50))
 
 
 def test_plan_stills_reports_pauses_that_kept_changing() -> None:
-    pauses = [Pause(5, 4000, "a")]
-    inserts, moving = plan_stills(pauses, [2000], [(1800, 3000)], 25.0)
-    assert moving == pauses
-    assert len(inserts) == 1, "a draft fills it anyway"
+    tape, log = _stills_tape(Pause(2, 4000, "a"))
+    stills = plan_stills(tape, _recorded(log, 7000, (1800, 3000)))
+    assert stills.moving == tape.pauses
+    assert len(stills.inserts) == 1, "a draft fills it anyway"
+
+
+def test_plan_stills_reports_pauses_that_ended_busy() -> None:
+    tape, log = _stills_tape(Pause(2, 4000, "a"), Pause(4, 3000, "b", scene_command=3))
+    samples = iter([None, 42, None])  # at commands 0 (a's scene), 3 (a's end, b's scene), 5 (b's end)
+    jobs = JobWatch(tape.pauses, sample=lambda pid: next(samples))
+    for line in log:
+        jobs.on_line(line, 1)
+    stills = plan_stills(tape, _recorded(log, 7000, (0, None)), jobs)
+    assert stills.moving == (tape.pauses[0],), "a's scene started job 42 and it ran at a's end; b ended idle"
 
 
 def test_job_watch_only_flags_commands_the_scene_started() -> None:
     pauses = [Pause(5, 4000, "a", scene_command=3), Pause(9, 4000, "b", scene_command=7)]
     jobs = {3: None, 6: 42, 7: 50, 10: 50}
-    watch = JobWatch(pauses, sample=lambda pid: jobs[current])
-    for current in sorted(jobs):
-        watch(current, 1)
-    watch(4, 1)  # not a sampling point
+    watch = JobWatch(pauses, sample=lambda pid: jobs.get(current))
+    for current in range(11):
+        watch.on_line(LogLine(current, "Type x"), 1)
+        watch.on_line(LogLine(current, " "), 1)  # not a progress line
     assert watch.busy(pauses[0]), "the scene started job 42 and it still runs"
     assert not watch.busy(pauses[1]), "job 50 ran before the scene (an editor, tmux)"
+    assert watch.busy_pauses(pauses) == [pauses[0]]
 
 
-def _stat(proc: Path, pid: int, name: str, ppid: int, pgrp: int, tpgid: int) -> None:
-    (proc / str(pid)).mkdir(parents=True)
-    fields = f"S {ppid} {pgrp} {pgrp} 34816 {tpgid} 4194560 0 0"
-    (proc / str(pid) / "stat").write_text(f"{pid} ({name}) {fields}\n", encoding="utf-8")
+@dataclass(frozen=True)
+class _Stat:
+    """A process for a fake ``/proc``: ``pgrp`` is its group, ``tpgid`` its terminal's foreground group."""
+
+    pid: int
+    name: str
+    ppid: int
+    pgrp: int
+    tpgid: int = -1
+
+    def write(self, proc: Path) -> None:
+        (proc / str(self.pid)).mkdir(parents=True)
+        fields = f"S {self.ppid} {self.pgrp} {self.pgrp} 34816 {self.tpgid} 4194560 0 0"
+        (proc / str(self.pid) / "stat").write_text(f"{self.pid} ({self.name}) {fields}\n", encoding="utf-8")
 
 
 @pytest.fixture
 def proc(tmp_path: Path) -> Path:
     root = tmp_path / "proc"
-    _stat(root, 10, "vhs", 1, 10, -1)
-    _stat(root, 11, "ttyd", 10, 10, -1)
+    _Stat(10, "vhs", 1, 10).write(root)
+    _Stat(11, "ttyd", 10, 10).write(root)
     return root
 
 
 def _shell(proc: Path, tpgid: int, tty_path: str) -> None:
-    _stat(proc, 12, "bash", 11, 12, tpgid)
+    _Stat(12, "bash", 11, 12, tpgid).write(proc)
     (proc / "12" / "fd").mkdir()
     (proc / "12" / "fd" / "0").symlink_to(tty_path)
 
@@ -176,8 +219,8 @@ def test_running_command_tells_commands_from_interactive_programs(proc: Path) ->
         os.close(slave)
 
 
-def test_shift_positions_adds_the_frames_filled_in_before() -> None:
-    inserts = [Insert(frame=10, count=30), Insert(frame=40, count=60)]
+def test_stills_shift_positions_by_the_frames_filled_in_before() -> None:
+    stills = Stills(30, (Insert(frame=10, count=30), Insert(frame=40, count=60)))
     positions = {"before": 300, "between": 1000, "after": 2000}
-    assert shift_positions(positions, inserts, 30) == {"before": 300, "between": 2000, "after": 5000}
-    assert shift_positions(positions, [], 30) == positions
+    assert stills.shifted(positions) == {"before": 300, "between": 2000, "after": 5000}
+    assert Stills(30).shifted(positions) == positions

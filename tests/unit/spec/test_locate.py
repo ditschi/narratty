@@ -49,7 +49,7 @@ def test_a_container_gets_the_sources_from_the_host(tmp_path: Path, monkeypatch:
 
 def test_hints_for_markdown_docs_use_markdown_terms(doc: Path, tmp_path: Path) -> None:
     from narratty.errors import CommandError
-    from narratty.render.cast import wait_timeout
+    from narratty.render.cast import TimedOutWait
     from narratty.render.exits import check
 
     log = tmp_path / "exits.log"
@@ -62,7 +62,7 @@ def test_hints_for_markdown_docs_use_markdown_terms(doc: Path, tmp_path: Path) -
     assert 'narratty="expect-failure"' in raised.value.hint
     assert "expect_exit: failure" not in raised.value.hint
     with pytest.raises(RenderError) as timed_out, located(doc):
-        raise wait_timeout(1000, "ready", None)
+        raise TimedOutWait(1000, "ready", None).error()
     assert timed_out.value.hint is not None
     assert "`timeout` in the block's run comment" in timed_out.value.hint
     assert "wait.timeout_ms" not in timed_out.value.hint

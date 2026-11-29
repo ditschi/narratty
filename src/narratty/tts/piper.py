@@ -4,6 +4,8 @@ Piper (``piper-tts``) is GPL-3.0, so narratty runs it as a subprocess
 (``python -m piper``) instead of importing it; see the design's licensing note.
 """
 
+# aihealth: disable=primitive_obsession -- implements TtsProvider (voice ids, text) and builds the piper argv
+
 from __future__ import annotations
 
 import hashlib

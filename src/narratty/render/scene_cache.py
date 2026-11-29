@@ -1,5 +1,8 @@
 """Conservative keys for recordings whose scenes share shell state."""
 
+# aihealth: disable=primitive_obsession -- keys are hex digests, entries JSON and positions
+# milliseconds: the on-disk format, which must stay byte-identical; wrappers add nothing.
+
 from __future__ import annotations
 
 import contextlib
@@ -12,7 +15,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -76,36 +79,60 @@ def workspace_digest(
     by size and modification time instead of their contents, which is much cheaper.
     """
     root = workspace.resolve()
-    excluded = {path.resolve() for path in exclude}
-    listed = _git_files(root)
+    tree = _Tree(root, frozenset(path.resolve() for path in exclude), ignore_bytecode, _git_files(root))
     digest = hashlib.sha256()
-    for directory, folders, files in os.walk(root, followlinks=False):
-        parent = Path(directory)
-        folders[:] = sorted(
-            folder
-            for folder in folders
-            if folder != ".git"
-            and not (ignore_bytecode and folder == "__pycache__")
-            and _canonical(parent / folder) not in excluded
-        )
-        for name in sorted([*folders, *files]):
-            path = parent / name
-            if _canonical(path) in excluded:
-                continue
-            info = path.lstat()
-            relative = path.relative_to(root).as_posix()
-            digest.update(os.fsencode(relative) + b"\0")
-            digest.update(str(info.st_mode).encode() + b"\0")
-            if stat.S_ISLNK(info.st_mode):
-                digest.update(os.fsencode(os.readlink(path)))
-            elif stat.S_ISREG(info.st_mode) and listed is not None and relative not in listed:
-                digest.update(f"{info.st_size}:{info.st_mtime_ns}".encode())
-            elif stat.S_ISREG(info.st_mode):
-                with path.open("rb") as source:
-                    for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                        digest.update(chunk)
-            digest.update(b"\0")
+    for path in tree.paths():
+        for chunk in tree.entry(path):
+            digest.update(chunk)
     return digest.hexdigest()
+
+
+@dataclass(frozen=True)
+class _Tree:
+    """The entries of a workspace that count, and the bytes each one adds to its digest.
+
+    ``listed`` are the files Git does not ignore; None outside a Git work tree.
+    """
+
+    root: Path
+    excluded: frozenset[Path]
+    ignore_bytecode: bool
+    listed: set[str] | None
+
+    def paths(self) -> Iterator[Path]:
+        """Every entry in walk order, each folder's entries sorted by name, links not followed."""
+        for directory, folders, files in os.walk(self.root, followlinks=False):
+            parent = Path(directory)
+            folders[:] = sorted(folder for folder in folders if self._descends(parent / folder))
+            for name in sorted([*folders, *files]):
+                if _canonical(parent / name) not in self.excluded:
+                    yield parent / name
+
+    def _descends(self, folder: Path) -> bool:
+        bytecode = self.ignore_bytecode and folder.name == "__pycache__"
+        return folder.name != ".git" and not bytecode and _canonical(folder) not in self.excluded
+
+    def entry(self, path: Path) -> Iterator[bytes]:
+        """The name, mode and content of ``path`` as the digest sees them."""
+        info = path.lstat()
+        relative = path.relative_to(self.root).as_posix()
+        yield os.fsencode(relative) + b"\0"
+        yield str(info.st_mode).encode() + b"\0"
+        if stat.S_ISLNK(info.st_mode):
+            yield os.fsencode(os.readlink(path))
+        elif stat.S_ISREG(info.st_mode) and self._ignored(relative):
+            yield f"{info.st_size}:{info.st_mtime_ns}".encode()
+        elif stat.S_ISREG(info.st_mode):
+            yield from _contents(path)
+        yield b"\0"
+
+    def _ignored(self, relative: str) -> bool:
+        return self.listed is not None and relative not in self.listed
+
+
+def _contents(path: Path) -> Iterator[bytes]:
+    with path.open("rb") as source:
+        yield from iter(lambda: source.read(1024 * 1024), b"")
 
 
 # Where the narratty image records the ID it was given at build time (see the Dockerfile).
@@ -128,13 +155,13 @@ _BROWSERS = (
 )
 
 
-def _file_identity(executable: str) -> tuple[str, int, int] | None:
+def _file_identity(executable: Path) -> tuple[str, int, int] | None:
     """The resolved file behind ``executable``, with its size and modification time."""
     try:
-        real = Path(executable).resolve()
-        if real.name == "snap" and Path(executable).parent == Path("/snap/bin"):
+        real = executable.resolve()
+        if real.name == "snap" and executable.parent == Path("/snap/bin"):
             # Snap commands all link to /usr/bin/snap; the revision is in the package's path.
-            real = Path("/snap", Path(executable).name, "current").resolve()
+            real = Path("/snap", executable.name, "current").resolve()
         info = real.stat()
     except OSError:
         return None
@@ -154,7 +181,7 @@ def tool_fingerprint() -> dict[str, Any]:
     tools = {}
     for name in (*_TOOLS, *_BROWSERS):
         executable = shutil.which(name)
-        if executable and (identity := _file_identity(executable)):
+        if executable and (identity := _file_identity(Path(executable))):
             tools[name] = identity
     rod = Path.home() / ".cache" / "rod" / "browser"
     try:
@@ -240,11 +267,119 @@ class SceneCacheStats:
     partial: int = 0  # files left by interrupted writes; their size counts in ``bytes``
 
 
+@dataclass(frozen=True)
+class ScenePositions:
+    """Where the scenes start in a video, and where the last one ends."""
+
+    starts_ms: dict[str, int]
+    end_ms: int
+
+    def cut_after(self, scenes: Sequence[str], index: int) -> int:
+        """Where scene ``index`` of ``scenes`` ends: where the next one starts, or the end."""
+        following = scenes[index + 1] if index + 1 < len(scenes) else None
+        return self.starts_ms[following] if following else self.end_ms
+
+
 _PARTIAL_GRACE_S = 3600
 
 
 def _position(value: Any) -> bool:
     return type(value) is int and value >= 0
+
+
+@dataclass(frozen=True)
+class _StoredPart:
+    """A part as an entry lists it, not checked yet."""
+
+    video: Any
+    start_ms: Any
+    end_ms: Any
+
+    @property
+    def valid(self) -> bool:
+        """Whether it names a recording in the cache and a span of it."""
+        return self._names_recording() and _position(self.start_ms) and self._spans()
+
+    def _names_recording(self) -> bool:
+        name = self.video
+        return isinstance(name, str) and Path(name).name == name and name.endswith(".mp4")
+
+    def _spans(self) -> bool:
+        return _position(self.end_ms) and self.start_ms < self.end_ms
+
+
+@dataclass(frozen=True)
+class _StoredEntry:
+    """An entry as its file holds it, not checked yet."""
+
+    parts: Any
+    starts_ms: Any
+    cut_ms: Any
+
+    def recording(self, videos: Path) -> SceneRecording | None:
+        """The recording it describes, or None when it is damaged or a recording is missing."""
+        footage = self._footage(videos)
+        if footage is None or not self._positions_valid():
+            return None
+        if not all(part.video.is_file() for part in footage):
+            return None
+        return SceneRecording(footage, self.starts_ms, self.cut_ms)
+
+    def _footage(self, videos: Path) -> tuple[Footage, ...] | None:
+        if not isinstance(self.parts, list) or not self.parts:
+            return None
+        parts = [_StoredPart(part["video"], part["start_ms"], part["end_ms"]) for part in self.parts]
+        if not all(part.valid for part in parts):
+            return None
+        return tuple(Footage(videos / part.video, part.start_ms, part.end_ms) for part in parts)
+
+    def _positions_valid(self) -> bool:
+        return self._starts_valid() and self._cut_valid()
+
+    def _starts_valid(self) -> bool:
+        starts = self.starts_ms
+        return isinstance(starts, dict) and all(
+            isinstance(scene, str) and _position(position) for scene, position in starts.items()
+        )
+
+    def _cut_valid(self) -> bool:
+        cut = self.cut_ms
+        return _position(cut) and cut != 0 and all(position < cut for position in self.starts_ms.values())
+
+
+@dataclass(frozen=True)
+class _FreshRecording:
+    """A newly stored recording of the scenes after the reused ones, and their entries.
+
+    ``prefix`` are the reused scenes' parts and ``first_ms`` is where the fresh scenes
+    start in the recording; ``positions`` are in the build's video, ``own`` in the recording.
+    """
+
+    name: str
+    prefix: list[dict[str, Any]]
+    first_ms: int
+    positions: ScenePositions
+    own: ScenePositions
+
+    def entries(self, scenes: Sequence[str], reused: set[str]) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Each fresh scene that has footage of its own, with its entry."""
+        for index, scene in enumerate(scenes):
+            if scene in reused:
+                continue
+            data = self._entry(scenes, index)
+            if data is not None:
+                yield scene, data
+
+    def _entry(self, scenes: Sequence[str], index: int) -> dict[str, Any] | None:
+        """The entry of scene ``index``; None when the scene has no footage of its own."""
+        cut, own_cut = self.positions.cut_after(scenes, index), self.own.cut_after(scenes, index)
+        if cut <= self.positions.starts_ms[scenes[index]] or own_cut <= self.first_ms:
+            return None
+        return {
+            "parts": [*self.prefix, {"video": self.name, "start_ms": self.first_ms, "end_ms": own_cut}],
+            "starts_ms": {other: self.positions.starts_ms[other] for other in scenes[: index + 1]},
+            "cut_ms": cut,
+        }
 
 
 class SceneCache:
@@ -262,63 +397,54 @@ class SceneCache:
 
     def get(self, key: str) -> SceneRecording | None:
         """Return a complete cache entry, or None for a missing or damaged entry."""
+        entry = self._entry(key)
         try:
-            data = json.loads(self._entry(key).read_text(encoding="utf-8"))
-            parts, starts, cut = data["parts"], data["starts_ms"], data["cut_ms"]
-            if not isinstance(parts, list) or not parts:
-                return None
-            footage = []
-            for part in parts:
-                name, begin, end = part["video"], part["start_ms"], part["end_ms"]
-                if not isinstance(name, str) or Path(name).name != name or not name.endswith(".mp4"):
-                    return None
-                if not (_position(begin) and _position(end) and begin < end):
-                    return None
-                footage.append(Footage(self.root / "videos" / name, begin, end))
-            if not isinstance(starts, dict) or not all(
-                isinstance(scene, str) and _position(position) for scene, position in starts.items()
-            ):
-                return None
-            if not _position(cut) or cut == 0 or any(position >= cut for position in starts.values()):
-                return None
-            if not all(part.video.is_file() for part in footage):
-                return None
+            data = json.loads(entry.read_text(encoding="utf-8"))
+            stored = _StoredEntry(data["parts"], data["starts_ms"], data["cut_ms"])
+            recording = stored.recording(self.root / "videos")
         except (OSError, ValueError, TypeError, KeyError):
             return None
-        # Marks the entry as used for `cache prune`; a read-only cache is still usable.
-        for used in (self._entry(key), *(part.video for part in footage)):
-            with contextlib.suppress(OSError):
-                used.touch()
-        return SceneRecording(tuple(footage), starts, cut)
+        if recording is not None:
+            # Marks the entry as used for `cache prune`; a read-only cache is still usable.
+            _touch(entry, *(part.video for part in recording.parts))
+        return recording
 
     def put(
         self,
         keys: dict[str, str],
         video: Path,
-        starts_ms: dict[str, int],
-        end_ms: int,
+        positions: ScenePositions,
         *,
         base: SceneRecording | None = None,
-        video_starts_ms: dict[str, int] | None = None,
-        video_end_ms: int | None = None,
+        video_positions: ScenePositions | None = None,
     ) -> None:
         """Atomically publish a recording after the build has passed its checks.
 
-        ``keys`` are the visible scenes in order and ``starts_ms``/``end_ms`` their
-        positions in the build's video. Without ``base`` that video is ``video``. With
-        it, the first scenes were reused from ``base`` and keep their entries; ``video``
-        is the fresh recording of the rest, and ``video_starts_ms``/``video_end_ms`` are
-        positions in it.
+        ``keys`` are the visible scenes in order and ``positions`` where they are in the
+        build's video. Without ``base`` that video is ``video``. With it, the first
+        scenes were reused from ``base`` and keep their entries; ``video`` is the fresh
+        recording of the rest, and ``video_positions`` are positions in it.
         """
         reused = set(base.starts_ms) if base else set()
         fresh = [scene for scene in keys if scene not in reused]
         if not fresh:
             return
-        own_starts = starts_ms if video_starts_ms is None else video_starts_ms
-        own_end = end_ms if video_end_ms is None else video_end_ms
-        videos, entries = self.root / "videos", self.root / "keys"
-        videos.mkdir(parents=True, exist_ok=True)
-        entries.mkdir(parents=True, exist_ok=True)
+        own = video_positions or positions
+        (self.root / "videos").mkdir(parents=True, exist_ok=True)
+        (self.root / "keys").mkdir(parents=True, exist_ok=True)
+        recording = _FreshRecording(
+            self._store_video(video),
+            _listed_parts(base),
+            own.starts_ms[fresh[0]] if base else 0,
+            positions,
+            own,
+        )
+        for scene, data in recording.entries(list(keys), reused):
+            _write_atomically(self._entry(keys[scene]), json.dumps(data, sort_keys=True))
+
+    def _store_video(self, video: Path) -> str:
+        """Copy ``video`` into the cache under a new name, and return that name."""
+        videos = self.root / "videos"
         name = f"{uuid.uuid4().hex}.mp4"
         staged = videos / f"{name}.part"
         try:
@@ -326,32 +452,7 @@ class SceneCache:
             os.replace(staged, videos / name)
         finally:
             staged.unlink(missing_ok=True)
-        prefix = [asdict(part) | {"video": part.video.name} for part in base.parts] if base else []
-        first = own_starts[fresh[0]] if base else 0
-        scenes = list(keys)
-        for index, scene in enumerate(scenes):
-            if scene in reused:
-                continue
-            following = scenes[index + 1] if index + 1 < len(scenes) else None
-            cut = starts_ms[following] if following else end_ms
-            own_cut = own_starts[following] if following else own_end
-            if cut <= starts_ms[scene] or own_cut <= first:
-                continue
-            data = json.dumps(
-                {
-                    "parts": [*prefix, {"video": name, "start_ms": first, "end_ms": own_cut}],
-                    "starts_ms": {other: starts_ms[other] for other in scenes[: index + 1]},
-                    "cut_ms": cut,
-                },
-                sort_keys=True,
-            )
-            entry = entries / f"{keys[scene]}.json"
-            pending = entry.with_name(f"{entry.name}.{uuid.uuid4().hex}.part")
-            try:
-                pending.write_text(data, encoding="utf-8")
-                os.replace(pending, entry)
-            finally:
-                pending.unlink(missing_ok=True)
+        return name
 
     def _partial(self) -> list[Path]:
         return [*(self.root / "videos").glob("*.part"), *(self.root / "keys").glob("*.part")]
@@ -374,26 +475,60 @@ class SceneCache:
         removed = [entry for entry in entries if entry.stat().st_mtime < cutoff]
         for entry in removed:
             entry.unlink()
-        referenced: set[str] = set()
-        for entry in entries:
-            if entry in removed:
-                continue
-            try:
-                parts = json.loads(entry.read_text(encoding="utf-8"))["parts"]
-                referenced.update(part["video"] for part in parts)
-            except (OSError, ValueError, TypeError, KeyError):
-                continue
-        videos = [
+        videos = self._unreferenced([entry for entry in entries if entry not in removed], cutoff)
+        partial_cutoff = min(cutoff, now - _PARTIAL_GRACE_S)
+        partial = [path for path in self._partial() if path.stat().st_mtime < partial_cutoff]
+        size = _remove([*videos, *partial])
+        return SceneCacheStats(len(removed), len(videos), size, len(partial))
+
+    def _unreferenced(self, entries: Sequence[Path], cutoff: float) -> list[Path]:
+        """Recordings older than ``cutoff`` that none of ``entries`` lists."""
+        referenced = _referenced(entries)
+        return [
             video
             for video in (self.root / "videos").glob("*.mp4")
             if video.name not in referenced and video.stat().st_mtime < cutoff
         ]
-        partial_cutoff = min(cutoff, now - _PARTIAL_GRACE_S)
-        partial = [path for path in self._partial() if path.stat().st_mtime < partial_cutoff]
-        size = sum(_size(path) for path in [*videos, *partial])
-        for path in [*videos, *partial]:
-            path.unlink(missing_ok=True)
-        return SceneCacheStats(len(removed), len(videos), size, len(partial))
+
+
+def _listed_parts(base: SceneRecording | None) -> list[dict[str, Any]]:
+    """The parts of ``base`` as an entry lists them (none without a base)."""
+    return [asdict(part) | {"video": part.video.name} for part in base.parts] if base else []
+
+
+def _remove(paths: Sequence[Path]) -> int:
+    """Remove ``paths``; returns the bytes they took."""
+    size = sum(_size(path) for path in paths)
+    for path in paths:
+        path.unlink(missing_ok=True)
+    return size
+
+
+def _touch(*paths: Path) -> None:
+    for path in paths:
+        with contextlib.suppress(OSError):
+            path.touch()
+
+
+def _write_atomically(path: Path, data: str) -> None:
+    pending = path.with_name(f"{path.name}.{uuid.uuid4().hex}.part")
+    try:
+        pending.write_text(data, encoding="utf-8")
+        os.replace(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def _referenced(entries: Sequence[Path]) -> set[str]:
+    """The recordings that the readable ``entries`` list."""
+    referenced: set[str] = set()
+    for entry in entries:
+        try:
+            parts = json.loads(entry.read_text(encoding="utf-8"))["parts"]
+            referenced.update(part["video"] for part in parts)
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    return referenced
 
 
 def _size(path: Path) -> int:

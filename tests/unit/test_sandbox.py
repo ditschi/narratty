@@ -8,8 +8,10 @@ from pathlib import Path
 
 import pytest
 
+from narratty.environment import EngineClient
 from narratty.errors import UsageError
 from narratty.sandbox import (
+    Approval,
     Policy,
     allowlist_network,
     apply_overrides,
@@ -99,13 +101,15 @@ def test_consent_is_asked_once_per_spec_and_sandbox(tmp_path: Path) -> None:
         asked.append(question)
         return True
 
-    ensure_consent(spec, _sandbox(), confirm=confirm, directory=tmp_path)
+    ensure_consent(spec, _sandbox(), approval=Approval(confirm=confirm), directory=tmp_path)
     assert asked == [], "the default sandbox needs no approval"
     full = _sandbox(network="full")
-    ensure_consent(spec, full, confirm=confirm, directory=tmp_path)
-    ensure_consent(spec, full, confirm=confirm, directory=tmp_path)
+    ensure_consent(spec, full, approval=Approval(confirm=confirm), directory=tmp_path)
+    ensure_consent(spec, full, approval=Approval(confirm=confirm), directory=tmp_path)
     assert len(asked) == 1 and "full network access" in asked[0]
-    ensure_consent(spec, _sandbox(network="full", ssh_agent=True), confirm=confirm, directory=tmp_path)
+    ensure_consent(
+        spec, _sandbox(network="full", ssh_agent=True), approval=Approval(confirm=confirm), directory=tmp_path
+    )
     assert len(asked) == 2, "a changed sandbox asks again"
 
 
@@ -113,12 +117,12 @@ def test_consent_refused_or_unavailable(tmp_path: Path) -> None:
     spec = tmp_path / "demo.narratty.yaml"
     full = _sandbox(network="full")
     with pytest.raises(UsageError, match="not approved"):
-        ensure_consent(spec, full, confirm=lambda _q: False, directory=tmp_path)
+        ensure_consent(spec, full, approval=Approval(confirm=lambda _q: False), directory=tmp_path)
     with pytest.raises(UsageError, match="full network access") as raised:
-        ensure_consent(spec, full, interactive=False, directory=tmp_path)
+        ensure_consent(spec, full, approval=Approval(interactive=False), directory=tmp_path)
     assert "--yes" in (raised.value.hint or "")
-    ensure_consent(spec, full, assume_yes=True, interactive=False, directory=tmp_path)
-    ensure_consent(spec, full, interactive=False, directory=tmp_path)  # remembered
+    ensure_consent(spec, full, approval=Approval(assume_yes=True, interactive=False), directory=tmp_path)
+    ensure_consent(spec, full, approval=Approval(interactive=False), directory=tmp_path)  # remembered
 
 
 def test_container_access(tmp_path: Path) -> None:
@@ -169,7 +173,9 @@ def test_allowlist_network_lifecycle() -> None:
 
     hosts = ["cache.example.com:443", "lic.example.com:27000", "cache.example.com:9092"]
     resolved = {"cache.example.com": "203.0.113.1", "lic.example.com": "203.0.113.2"}
-    with allowlist_network("docker", "img", hosts, resolver=resolved.__getitem__, run=engine) as network:
+    with allowlist_network(
+        EngineClient("docker", engine), "img", hosts, resolver=resolved.__getitem__
+    ) as network:
         assert network.startswith("narratty-")
         assert calls[0] == ["docker", "network", "create", "--internal", network]
         runs = [c for c in calls if c[1] == "run"]
@@ -183,8 +189,6 @@ def test_allowlist_network_lifecycle() -> None:
 
 
 def test_extra_grants_need_consent(tmp_path: Path) -> None:
-    from narratty.sandbox import ensure_consent
-
     spec = tmp_path / "s.narratty.yaml"
     asked: list[str] = []
 
@@ -192,8 +196,12 @@ def test_extra_grants_need_consent(tmp_path: Path) -> None:
         asked.append(question)
         return True
 
-    ensure_consent(spec, Sandbox(), confirm=confirm, directory=tmp_path, extra=["building as root"])
+    ensure_consent(
+        spec, Sandbox(), approval=Approval(confirm=confirm), directory=tmp_path, extra=["building as root"]
+    )
     assert "building as root" in asked[0]
-    ensure_consent(spec, Sandbox(), confirm=confirm, directory=tmp_path, extra=["building as root"])
-    ensure_consent(spec, Sandbox(), confirm=confirm, directory=tmp_path)
+    ensure_consent(
+        spec, Sandbox(), approval=Approval(confirm=confirm), directory=tmp_path, extra=["building as root"]
+    )
+    ensure_consent(spec, Sandbox(), approval=Approval(confirm=confirm), directory=tmp_path)
     assert len(asked) == 1, "remembered; nothing to ask without grants"

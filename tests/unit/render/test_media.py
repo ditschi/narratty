@@ -138,7 +138,13 @@ def test_missing_tool(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_mux_adds_a_soft_subtitle_track(tmp_path: Path) -> None:
     runner = FakeRunner(stdout=json.dumps({"streams": [], "format": {"duration": "12.5"}}))
     srt = tmp_path / "subtitles.srt"
-    media.mux(Path("v.mp4"), Path("a.wav"), tmp_path / "o.mp4", subtitles=srt, runner=runner)
+    media.mux(
+        Path("v.mp4"),
+        Path("a.wav"),
+        tmp_path / "o.mp4",
+        options=media.MuxOptions(subtitles=srt),
+        runner=runner,
+    )
     argv, kwargs = runner.calls[-1]
     assert argv[argv.index("-c:v") + 1] == "copy"
     assert argv[argv.index("-c:s") + 1] == "mov_text"
@@ -151,9 +157,8 @@ def test_mux_adds_a_soft_subtitle_track(tmp_path: Path) -> None:
 def test_mux_burns_subtitles_in(tmp_path: Path) -> None:
     runner = FakeRunner()
     srt = tmp_path / "subtitles.srt"
-    media.mux(
-        Path("v.mp4"), Path("a.wav"), tmp_path / "o.mp4", subtitles=srt, burn=True, fast=True, runner=runner
-    )
+    options = media.MuxOptions(subtitles=srt, burn=True, fast=True)
+    media.mux(Path("v.mp4"), Path("a.wav"), tmp_path / "o.mp4", options=options, runner=runner)
     argv, kwargs = runner.calls[0]
     graph = argv[argv.index("-filter_complex") + 1]
     subtitles, scale = graph.split(";")
@@ -167,7 +172,9 @@ def test_mux_burns_subtitles_in(tmp_path: Path) -> None:
 
 def test_draft_mux_without_subtitles_still_shrinks(tmp_path: Path) -> None:
     runner = FakeRunner()
-    media.mux(Path("v.mp4"), Path("a.wav"), tmp_path / "o.mp4", fast=True, runner=runner)
+    media.mux(
+        Path("v.mp4"), Path("a.wav"), tmp_path / "o.mp4", options=media.MuxOptions(fast=True), runner=runner
+    )
     argv = runner.calls[0][0]
     assert argv[argv.index("-filter_complex") + 1] == "[0:v]scale=trunc(iw/4)*2:trunc(ih/4)*2[small]"
     assert argv[argv.index("-c:v") + 1] == "libx264"
@@ -176,7 +183,13 @@ def test_draft_mux_without_subtitles_still_shrinks(tmp_path: Path) -> None:
 def test_mux_with_overlays_reencodes(tmp_path: Path) -> None:
     runner = FakeRunner(stdout='{"format": {"duration": "4.0"}, "streams": []}')
     overlay = OverlayImage(tmp_path / "o.png", "10", "10", 500, 1500)
-    media.mux(Path("v.mp4"), Path("a.wav"), tmp_path / "o.mp4", overlays=[overlay], runner=runner)
+    media.mux(
+        Path("v.mp4"),
+        Path("a.wav"),
+        tmp_path / "o.mp4",
+        options=media.MuxOptions(overlays=[overlay]),
+        runner=runner,
+    )
     argv = runner.calls[-1][0]
     assert argv[argv.index("-loop") + 1 : argv.index("-loop") + 8] == [
         "1",
@@ -253,9 +266,8 @@ def test_run_vhs_reports_each_line_as_it_arrives(tmp_path: Path, monkeypatch: py
 def test_mux_adds_the_frame_above_the_picture(tmp_path: Path) -> None:
     runner = FakeRunner()
     srt = tmp_path / "subtitles.srt"
-    media.mux(
-        Path("v.mp4"), Path("a.wav"), tmp_path / "o.mp4", subtitles=srt, burn=True, band=57, runner=runner
-    )
+    options = media.MuxOptions(subtitles=srt, burn=True, band=57)
+    media.mux(Path("v.mp4"), Path("a.wav"), tmp_path / "o.mp4", options=options, runner=runner)
     argv, _ = runner.calls[0]
     graph = argv[argv.index("-filter_complex") + 1]
     assert graph.startswith(

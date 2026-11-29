@@ -1,34 +1,34 @@
 """``narratty build``: the full pipeline, from spec to narrated mp4 (or asciicast)."""
 
+# aihealth: disable=excess_arguments -- typer command: each parameter is one of its CLI options
+
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import typer
 
 from narratty.cli.arguments import SpecArgument
 from narratty.cli.options import (
-    AllowDirtyOption,
-    AllowHostOption,
+    DemoOptions,
+    DemoOptionsGroup,
     EndCardOption,
-    EnvImageOption,
     IgnoreExitOption,
     ImageOption,
-    KeepEnvOption,
-    KeepWorkspaceOption,
-    NetworkMode,
-    NetworkOption,
-    NoEnvOption,
     OfflineOption,
-    RebuildEnvOption,
     RuntimeOption,
-    WorkspaceMode,
-    WorkspaceModeOption,
     YesOption,
-    sandbox_request,
+    with_option_groups,
 )
 from narratty.runtime import Runtime
+
+if TYPE_CHECKING:
+    from narratty.build import BuildResult
+    from narratty.container import SandboxRequest
 
 
 class OutputFormat(StrEnum):
@@ -47,6 +47,100 @@ class SubtitleMode(StrEnum):
     BURN = "burn"
 
 
+@dataclass(frozen=True)
+class _Build:
+    """What ``narratty build`` was asked to make."""
+
+    spec: Path
+    output: Path | None
+    output_format: OutputFormat
+    work_dir: Path | None
+    max_drift: float
+    subtitles: SubtitleMode | None
+    draft: bool
+    fast: bool
+    scene_cache: bool
+    refresh_scene_cache: bool
+    ignore_exit: bool
+    end_card: bool | None
+    offline: bool
+
+    @property
+    def cast(self) -> bool:
+        """Whether this makes an asciicast instead of an mp4."""
+        return self.output_format is OutputFormat.CAST
+
+    @property
+    def subtitle_mode(self) -> str | None:
+        """The ``--subtitles`` override, if any."""
+        return self.subtitles.value if self.subtitles else None
+
+    def validate(self) -> None:
+        """Reject options that do not go together."""
+        from narratty.errors import UsageError
+
+        conflicts = (
+            (self.draft and self.cast, "--draft only applies to --format mp4"),
+            (
+                self.refresh_scene_cache and not self.scene_cache,
+                "--refresh-scene-cache requires --scene-cache",
+            ),
+            (self.cast and self.scene_cache, "--scene-cache only applies to --format mp4"),
+        )
+        for conflict, message in conflicts:
+            if conflict:
+                raise UsageError(message)
+
+    def default_output(self) -> Path:
+        """Where the result goes: ``--output``, else next to the spec."""
+        from narratty.build import default_output
+
+        suffix = ".html" if self.cast else ".draft.mp4" if self.draft else ".mp4"
+        return self.output or default_output(self.spec, suffix)
+
+    def container_args(self) -> list[str]:
+        """The options to pass on to ``narratty build`` in a container."""
+        from narratty.end_card import container_flag
+
+        flags = {
+            "--draft": self.draft,
+            "--fast": self.fast,
+            "--scene-cache": self.scene_cache,
+            "--refresh-scene-cache": self.refresh_scene_cache,
+            "--ignore-exit": self.ignore_exit,
+        }
+        return [
+            "--format",
+            self.output_format.value,
+            "--max-drift",
+            str(self.max_drift),
+            container_flag(self.spec, self.end_card),
+            *(["--subtitles", self.subtitles.value] if self.subtitles else []),
+            *(flag for flag, given in flags.items() if given),
+        ]
+
+    def run(self, request: SandboxRequest, log: Callable[[str], None]) -> BuildResult:
+        """Build the asciicast or the video here (a cast takes the options it shares with an mp4)."""
+        from narratty.build import BuildOptions, build, build_cast
+
+        options = BuildOptions(
+            work_dir=self.work_dir,
+            offline=self.offline,
+            max_drift=self.max_drift,
+            workspace=request.workspace,
+            end_card=self.end_card,
+            subtitles=self.subtitle_mode,
+            draft=self.draft,
+            fast=self.fast,
+            ignore_exit=self.ignore_exit,
+            scene_cache=self.scene_cache,
+            refresh_scene_cache=self.refresh_scene_cache,
+        )
+        builder = build_cast if self.cast else build
+        return builder(self.spec, self.output, options=options, sandbox=request, log=log)
+
+
+@with_option_groups
 def build_command(
     spec: Path = SpecArgument,
     output: Path | None = typer.Option(
@@ -97,15 +191,7 @@ def build_command(
         False, "--refresh-scene-cache", help="Record all scenes again and refresh the scene cache."
     ),
     ignore_exit: bool = IgnoreExitOption,
-    workspace_mode: WorkspaceMode | None = WorkspaceModeOption,
-    keep_workspace: bool = KeepWorkspaceOption,
-    allow_dirty: bool = AllowDirtyOption,
-    network: NetworkMode | None = NetworkOption,
-    allow_host: list[str] | None = AllowHostOption,
-    env_image: str | None = EnvImageOption,
-    no_env: bool = NoEnvOption,
-    keep_env: bool = KeepEnvOption,
-    rebuild_env: bool = RebuildEnvOption,
+    demo: DemoOptions = DemoOptionsGroup,
     yes: bool = YesOption,
     end_card: bool | None = EndCardOption,
     offline: bool = OfflineOption,
@@ -113,92 +199,47 @@ def build_command(
     image: str | None = ImageOption,
 ) -> None:
     """Build the narrated video (or asciicast)."""
-    from narratty.build import build, build_cast, default_output
-    from narratty.container import delegate
-    from narratty.end_card import container_flag
-    from narratty.environment import EnvironmentOptions
-    from narratty.errors import UsageError
+    from narratty.cli.progress import exit_if_delegated, progress
+    from narratty.container import DelegateOptions, delegate
     from narratty.paths import host_path
     from narratty.ui.console import err, out
 
-    cast = output_format is OutputFormat.CAST
-    if draft and cast:
-        raise UsageError("--draft only applies to --format mp4")
-    if refresh_scene_cache and not scene_cache:
-        raise UsageError("--refresh-scene-cache requires --scene-cache")
-    if cast and scene_cache:
-        raise UsageError("--scene-cache only applies to --format mp4")
-    suffix = ".html" if cast else ".draft.mp4" if draft else ".mp4"
-    env = EnvironmentOptions(no_env, env_image, keep_env, rebuild_env)
-    request = sandbox_request(workspace_mode, keep_workspace, allow_dirty, network, allow_host, yes, env)
-    code = delegate(
-        "build",
+    job = _Build(
         spec,
-        runtime=runtime,
-        image=image,
-        output=output or default_output(spec, suffix),
-        work_dir=work_dir,
-        extra_args=[
-            "--format",
-            output_format.value,
-            "--max-drift",
-            str(max_drift),
-            container_flag(spec, end_card),
-            *(["--subtitles", subtitles.value] if subtitles else []),
-            *(["--draft"] if draft else []),
-            *(["--fast"] if fast else []),
-            *(["--scene-cache"] if scene_cache else []),
-            *(["--refresh-scene-cache"] if refresh_scene_cache else []),
-            *(["--ignore-exit"] if ignore_exit else []),
-        ],
-        sandbox=request,
-        ignore_exit=ignore_exit,
+        output,
+        output_format,
+        work_dir,
+        max_drift,
+        subtitles,
+        draft,
+        fast,
+        scene_cache,
+        refresh_scene_cache,
+        ignore_exit,
+        end_card,
+        offline,
     )
-    if code is not None:
-        raise typer.Exit(code)
-
-    from narratty.spec.compile import located
-
-    with err.status("building") as status, located(spec):
-
-        def log(message: str) -> None:
-            status.update(message)
-            err.print(f"[dim]{message}[/]", highlight=False, soft_wrap=True)
-
-        if cast:
-            result = build_cast(
-                spec,
-                output,
+    job.validate()
+    request = demo.demo_request(yes)
+    exit_if_delegated(
+        delegate(
+            "build",
+            spec,
+            runtime=runtime,
+            image=image,
+            options=DelegateOptions(
+                output=job.default_output(),
                 work_dir=work_dir,
-                offline=offline,
-                workspace=request.workspace,
-                end_card=end_card,
-                subtitles=subtitles.value if subtitles else None,
-                fast=fast,
-                ignore_exit=ignore_exit,
+                extra_args=job.container_args(),
                 sandbox=request,
-                log=log,
-            )
-        else:
-            result = build(
-                spec,
-                output,
-                work_dir=work_dir,
-                offline=offline,
-                max_drift=max_drift,
-                workspace=request.workspace,
-                end_card=end_card,
-                subtitles=subtitles.value if subtitles else None,
-                draft=draft,
-                fast=fast,
                 ignore_exit=ignore_exit,
-                sandbox=request,
-                log=log,
-                scene_cache=scene_cache,
-                refresh_scene_cache=refresh_scene_cache,
-            )
+            ),
+        )
+    )
+    with progress(spec, "building") as log:
+        result = job.run(request, log)
     err.print(
-        f"{'cast' if cast else 'video'} {result.video_ms / 1000:.2f}s, "
+        f"{'cast' if job.cast else 'video'} {result.video_ms / 1000:.2f}s, "
         f"planned {result.expected_ms / 1000:.2f}s ({result.drift:+.1%})",
         highlight=False,
     )

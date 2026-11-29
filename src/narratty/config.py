@@ -2,23 +2,18 @@
 
 from __future__ import annotations
 
-import os
 import tomllib
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from narratty.errors import UsageError
+from narratty.paths import app_dir
 
 
 def config_dir(env: Mapping[str, str] | None = None) -> Path:
     """``~/.config/narratty`` (``NARRATTY_CONFIG_DIR`` overrides it)."""
-    env = os.environ if env is None else env
-    if override := env.get("NARRATTY_CONFIG_DIR"):
-        return Path(override).expanduser()
-    from platformdirs import user_config_path
-
-    return user_config_path("narratty")
+    return app_dir("config", "NARRATTY_CONFIG_DIR", env)
 
 
 def config_file(directory: Path | None = None) -> Path:

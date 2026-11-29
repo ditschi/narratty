@@ -14,6 +14,9 @@ an all-lowercase term matches any case. A leading dot is spoken as "dot" (``.git
 → "dot gitignore"), also before a matched term.
 """
 
+# aihealth: disable=primitive_obsession -- false positive: re.sub's re.Match[str] callback counts as str
+# (without it 6 of 19 parameters are primitive, under the 30 % threshold)
+
 from __future__ import annotations
 
 import hashlib
@@ -58,34 +61,45 @@ class Entry:
     say: str
     source: str
 
+    @property
+    def case_sensitive(self) -> bool:
+        """True when the term has a capital letter, so it matches only that exact case."""
+        return self.term != self.term.lower()
 
-def _is_case_sensitive(term: str) -> bool:
-    return term != term.lower()
+    @property
+    def key(self) -> str:
+        """What a later level's entry must match to replace this one."""
+        return self.term if self.case_sensitive else self.term.lower()
+
+
+def _merged(entries: Iterable[Entry]) -> list[Entry]:
+    """``entries`` with later ones replacing earlier ones for the same term."""
+    merged: dict[str, Entry] = {}
+    for entry in entries:
+        merged.pop(entry.key, None)  # keep insertion order = order of the winning level
+        merged[entry.key] = entry
+    return list(merged.values())
+
+
+def _terms_pattern(entries: list[Entry]) -> re.Pattern[str] | None:
+    """A whole-word pattern of every term (longest first), or None without entries."""
+    terms = sorted({e.term for e in entries}, key=len, reverse=True)
+    if not terms:
+        return None
+    return re.compile(r"(?<![\w.])\.?(?:" + "|".join(re.escape(t) for t in terms) + r")(?!\w)", re.IGNORECASE)
 
 
 class Lexicon:
     """Merged entries; :meth:`apply` rewrites narration for the TTS engine."""
 
     def __init__(self, entries: Iterable[Entry] = ()) -> None:
-        merged: dict[str, Entry] = {}
-        for entry in entries:
-            key = entry.term if _is_case_sensitive(entry.term) else entry.term.lower()
-            merged.pop(key, None)  # keep insertion order = order of the winning level
-            merged[key] = entry
-        self.entries = list(merged.values())
-        self._exact = {e.term: e.say for e in self.entries if _is_case_sensitive(e.term)}
-        self._folded = {e.term: e.say for e in self.entries if not _is_case_sensitive(e.term)}
-        terms = sorted({e.term for e in self.entries}, key=len, reverse=True)
-        self._pattern = (
-            re.compile(
-                r"(?<![\w.])\.?(?:" + "|".join(re.escape(t) for t in terms) + r")(?!\w)", re.IGNORECASE
-            )
-            if terms
-            else None
-        )
+        self.entries = _merged(entries)
+        self._exact = {e.term: e.say for e in self.entries if e.case_sensitive}
+        self._folded = {e.term: e.say for e in self.entries if not e.case_sensitive}
+        self._pattern = _terms_pattern(self.entries)
 
     def __bool__(self) -> bool:
-        return bool(self.entries)
+        return self._pattern is not None  # there is a pattern exactly when there are entries
 
     def say(self, word: str) -> str | None:
         """The replacement for ``word``, or None when no entry matches it."""
@@ -103,14 +117,14 @@ class Lexicon:
         A leading dot left over (``.gitignore``) is spoken as "dot", which engines drop.
         """
         if self._pattern is not None:
-
-            def replace(match: re.Match[str]) -> str:
-                word = match.group(0)
-                spoken = self.say(word)
-                return word if spoken is None else spoken
-
-            text = self._pattern.sub(replace, text)
+            text = self._pattern.sub(self._replace, text)
         return _LEADING_DOT.sub(f"{DOT} ", text)
+
+    def _replace(self, match: re.Match[str]) -> str:
+        """The spoken form of a matched term (the term itself when no entry has it)."""
+        word = match.group(0)
+        spoken = self.say(word)
+        return word if spoken is None else spoken
 
     def unknown_words(self, text: str) -> list[str]:
         """Words that look hard to pronounce and no entry covers, in order, without repeats."""
@@ -128,15 +142,23 @@ def parse_entries(data: Mapping[str, Any], source: str) -> list[Entry]:
     """Entries from ``term = "say"`` or ``[term] say = "..."`` pairs."""
     entries: list[Entry] = []
     for term, value in data.items():
-        say = value.get("say") if isinstance(value, dict) else value
-        extra = set(value) - {"say"} if isinstance(value, dict) else set()
-        if not term.strip() or not isinstance(say, str) or not say.strip() or extra:
+        say = _respelling(value)
+        if say is None or not term.strip():
             raise UsageError(
                 f"{source}: invalid lexicon entry {term!r}",
                 hint='Write `term = "how to say it"` or a [term] table with a `say` key.',
             )
-        entries.append(Entry(term.strip(), say.strip(), source))
+        entries.append(Entry(term.strip(), say, source))
     return entries
+
+
+def _respelling(value: Any) -> str | None:
+    """The non-blank string an entry gives directly or as a table's only key, ``say``."""
+    if isinstance(value, dict):
+        value = value.get("say") if set(value) == {"say"} else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return value.strip()
 
 
 def read_file(path: Path) -> list[Entry]:

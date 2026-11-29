@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from dataclasses import astuple, dataclass
 from pathlib import Path
 
 import pytest
@@ -56,21 +57,29 @@ def test_config_must_be_a_boolean(tmp_path: Path) -> None:
         default_enabled(_config(tmp_path, '[end_card]\nenabled = "no"\n'))
 
 
+@dataclass(frozen=True)
+class Choice:
+    """Where the end card is switched: the CLI flag, the spec and the config file."""
+
+    flag: bool | None
+    in_spec: bool | None
+    in_config: bool
+
+
 @pytest.mark.parametrize(
-    ("flag", "in_spec", "in_config", "expected"),
+    ("choice", "expected"),
     [
-        (None, None, False, False),
-        (None, True, False, True),
-        (None, False, True, False),
-        (True, False, False, True),
-        (False, True, True, False),
+        (Choice(None, None, False), False),
+        (Choice(None, True, False), True),
+        (Choice(None, False, True), False),
+        (Choice(True, False, False), True),
+        (Choice(False, True, True), False),
     ],
+    ids=lambda value: "-".join(map(str, astuple(value))) if isinstance(value, Choice) else None,
 )
-def test_flag_beats_spec_beats_config(
-    tmp_path: Path, flag: bool | None, in_spec: bool | None, in_config: bool, expected: bool
-) -> None:
-    directory = _config(tmp_path, f"[end_card]\nenabled = {str(in_config).lower()}\n")
-    assert is_enabled(_spec(enabled=in_spec), flag, directory) is expected
+def test_flag_beats_spec_beats_config(tmp_path: Path, choice: Choice, expected: bool) -> None:
+    directory = _config(tmp_path, f"[end_card]\nenabled = {str(choice.in_config).lower()}\n")
+    assert is_enabled(_spec(enabled=choice.in_spec), choice.flag, directory) is expected
 
 
 def test_with_end_card_resolves_the_spec() -> None:

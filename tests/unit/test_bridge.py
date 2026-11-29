@@ -7,9 +7,9 @@ import os
 from pathlib import Path
 
 from narratty import bridge
-from narratty.render.cast import record
+from narratty.render.cast import ShellSetup, record
 from narratty.render.script import HelperPlacement, build_script
-from narratty.render.tape import generate_tape
+from narratty.render.tape import TapeOptions, generate_tape
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
 
@@ -49,8 +49,7 @@ def test_remote_shell_and_local_end_card(tmp_path: Path) -> None:
     recording = record(
         build_script(spec, build_timeline(spec, {}), placement=HelperPlacement(bridged=True)),
         terminal=spec.terminal,
-        cwd=tmp_path,
-        env=env,
+        setup=ShellSetup(tmp_path, env),
         title="T",
     )
     output = "".join(json.loads(line)[2] for line in recording.cast.splitlines()[1:])
@@ -64,8 +63,7 @@ def test_remote_tape_leaves_the_environment_for_the_card() -> None:
         spec,
         build_timeline(spec, {}),
         Path("/out/v.mp4"),
-        python="py",
-        placement=HelperPlacement(bridged=True),
+        TapeOptions(python="py", placement=HelperPlacement(bridged=True)),
     )
     card = tape.split("# end card\n", 1)[1].splitlines()
     assert card[:5] == [

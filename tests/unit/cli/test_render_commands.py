@@ -7,8 +7,9 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from narratty.build import BuildResult
+from narratty.build import BuildOptions, BuildResult
 from narratty.cli.app import app
+from narratty.container import DelegateOptions
 from narratty.errors import SyncError, UsageError
 from narratty.tts.base import TtsProvider
 from tests.helpers import plain
@@ -93,7 +94,8 @@ def test_render_writes_the_silent_video(spec: Path, monkeypatch: pytest.MonkeyPa
 
 def test_build_reports_drift(spec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_build(spec_path: Path, output: Path | None, **kwargs: object) -> BuildResult:
-        assert kwargs["max_drift"] == 0.05
+        options = kwargs["options"]
+        assert isinstance(options, BuildOptions) and options.max_drift == 0.05
         return BuildResult(spec_path.with_suffix(".mp4"), 10000, 9800, ())
 
     monkeypatch.setattr("narratty.build.build", fake_build)
@@ -116,7 +118,8 @@ def test_build_cast_writes_page_cast_and_audio(spec: Path, monkeypatch: pytest.M
     assert "data:audio/mpeg;base64,SUQz" in page.read_text(encoding="utf-8")
 
 
-def test_build_cast_in_a_container(spec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _delegated(monkeypatch: pytest.MonkeyPatch, args: list[str]) -> DelegateOptions:
+    """Invoke ``args`` with the container faked; the options of the first delegated command."""
     calls: list[dict[str, object]] = []
 
     def fake_delegate(command: str, spec_path: Path, **kwargs: object) -> int:
@@ -124,10 +127,17 @@ def test_build_cast_in_a_container(spec: Path, monkeypatch: pytest.MonkeyPatch) 
         return 0
 
     monkeypatch.setattr("narratty.container.delegate", fake_delegate)
-    result = runner.invoke(app, ["build", str(spec), "-f", "cast", "--runtime", "docker"])
+    result = runner.invoke(app, args)
     assert result.exit_code == 0, result.output
-    assert calls[0]["output"] == spec.with_name("demo.html")
-    extra = calls[0]["extra_args"]
+    options = calls[0]["options"]
+    assert isinstance(options, DelegateOptions)
+    return options
+
+
+def test_build_cast_in_a_container(spec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    options = _delegated(monkeypatch, ["build", str(spec), "-f", "cast", "--runtime", "docker"])
+    assert options.output == spec.with_name("demo.html")
+    extra = options.extra_args
     assert isinstance(extra, list) and extra[:2] == ["--format", "cast"]
 
 
@@ -163,8 +173,9 @@ def test_plan_draft_starts_no_container(spec: Path, monkeypatch: pytest.MonkeyPa
 
 def test_build_draft_passes_its_options(spec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fake_build(spec_path: Path, output: Path | None, **kwargs: object) -> BuildResult:
-        assert kwargs["draft"] is True
-        assert kwargs["subtitles"] == "track"
+        options = kwargs["options"]
+        assert isinstance(options, BuildOptions) and options.draft is True
+        assert options.subtitles == "track"
         return BuildResult(spec_path.with_name("demo.draft.mp4"), 10000, 10000, ())
 
     monkeypatch.setattr("narratty.build.build", fake_build)
@@ -173,19 +184,11 @@ def test_build_draft_passes_its_options(spec: Path, monkeypatch: pytest.MonkeyPa
 
 
 def test_build_draft_in_a_container(spec: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[dict[str, object]] = []
-
-    def fake_delegate(command: str, spec_path: Path, **kwargs: object) -> int:
-        calls.append(kwargs)
-        return 0
-
-    monkeypatch.setattr("narratty.container.delegate", fake_delegate)
-    result = runner.invoke(
-        app, ["build", str(spec), "--draft", "--subtitles", "files", "--runtime", "docker"]
+    options = _delegated(
+        monkeypatch, ["build", str(spec), "--draft", "--subtitles", "files", "--runtime", "docker"]
     )
-    assert result.exit_code == 0, result.output
-    assert calls[0]["output"] == spec.with_name("demo.draft.mp4")
-    extra = calls[0]["extra_args"]
+    assert options.output == spec.with_name("demo.draft.mp4")
+    extra = options.extra_args
     assert isinstance(extra, list) and extra[-3:] == ["--subtitles", "files", "--draft"]
 
 
@@ -198,7 +201,9 @@ def test_scene_cache_flags_are_forwarded(spec: Path, monkeypatch: pytest.MonkeyP
     calls: list[dict[str, object]] = []
 
     def fake_build(spec_path: Path, output: Path | None, **kwargs: object) -> BuildResult:
-        calls.append(kwargs)
+        options = kwargs["options"]
+        assert isinstance(options, BuildOptions)
+        calls.append(vars(options))
         return BuildResult(spec_path.with_suffix(".mp4"), 1000, 1000, ())
 
     monkeypatch.setattr("narratty.build.build", fake_build)

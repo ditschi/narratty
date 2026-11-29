@@ -10,6 +10,8 @@ A helper that cannot work (a missing tool) prints ``narratty error: …``; the
 recorders stop waiting and fail the build with that message (see :data:`ERROR`).
 """
 
+# aihealth: disable=primitive_obsession -- shell quoting: it turns text into sh words, text in, text out
+
 from __future__ import annotations
 
 import re
@@ -20,6 +22,8 @@ ERROR = r"narratty error: (.+)"
 
 _SAFE = frozenset(string.ascii_letters + string.digits + "_./:@+=,-")
 _PLAIN = _SAFE | {" "}
+# What a script must not hold to be typed inside single quotes and at tmux's prompt.
+_UNTYPEABLE = ("'", "#", "\\\\")
 
 
 def _printf(text: str, keep: frozenset[str]) -> str:
@@ -70,7 +74,7 @@ def need(tools: list[str], purpose: str, where: str) -> str:
 
 
 def _check(script: str) -> str:
-    if "'" in script or "#" in script or "\\\\" in script:
+    if any(unsafe in script for unsafe in _UNTYPEABLE):
         raise ValueError(f"not safe to type: {script!r}")
     return script
 

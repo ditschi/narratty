@@ -17,11 +17,16 @@ from __future__ import annotations
 
 import os
 import termios
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from narratty.errors import RenderError
+from narratty.render.media import LogLine, MediaInfo, is_progress
+
+if TYPE_CHECKING:
+    from narratty.render.tape import Tape
 
 SETTLE_MS = 1000
 STILL_MS = 500
@@ -58,65 +63,110 @@ def command_keyword(line: str) -> str:
     return word.split("@")[0].split("+")[0]
 
 
-def pause_ends_ms(
-    commands: Sequence[str], pauses: Sequence[Pause], printed: Sequence[tuple[float, str]], video_ms: int
-) -> list[int]:
-    """Where each pause ends in the recorded video.
+@dataclass(frozen=True)
+class Recorded:
+    """The fast recording: VHS's log, what ffprobe says about the video, and its still
+    stretches in milliseconds (end ``None``: until the end)."""
 
-    ``commands`` are the tape's command keywords, ``printed`` VHS's progress lines with
-    the time (seconds) each was printed. Hidden stretches are left out, and the result
-    is scaled to the video's real length, since VHS's frame rate drifts a little.
-    """
-    progress = list(printed)
-    for index, keyword in enumerate(commands):
-        if index >= len(progress) or progress[index][1].split(maxsplit=1)[0] != keyword:
-            raise RenderError(
-                "could not follow VHS's progress output to find the pauses",
-                hint="Build without --fast.",
+    log: Sequence[LogLine]
+    info: MediaInfo
+    freezes: Sequence[tuple[int, int | None]]
+
+
+@dataclass(frozen=True)
+class Stills:
+    """Frames to repeat for the shortened pauses, the pauses that were not still, and the
+    recording's frame rate."""
+
+    frame_rate: float
+    inserts: tuple[Insert, ...] = ()
+    moving: tuple[Pause, ...] = ()
+
+    def shifted(self, positions: Mapping[str, int]) -> dict[str, int]:
+        """Where positions (ms) in the recording land once the ``inserts`` are filled in."""
+        frame_ms = 1000 / self.frame_rate if self.frame_rate else 0.0
+        return {
+            label: position
+            + round(
+                sum(insert.count for insert in self.inserts if insert.frame * frame_ms < position) * frame_ms
             )
-    starts = [stamp for stamp, _ in progress[: len(commands)]]
-    end = progress[len(commands)][0] if len(progress) > len(commands) else starts[-1]
-    visible_before: list[float] = []  # recorded seconds before each command starts
-    recorded, visible, started = 0.0, False, False
-    for index, keyword in enumerate(commands):
-        if visible:
-            recorded += starts[index] - starts[index - 1]
-        visible_before.append(recorded)
-        if not started and keyword not in _SETTINGS:
-            started, visible = True, keyword != "Hide"  # recording starts after the settings
-        elif keyword in ("Hide", "Show"):
-            visible = keyword == "Show"
-    total = recorded + (end - starts[-1] if visible else 0.0)
-    scale = video_ms / (total * 1000) if total else 1.0
+            for label, position in positions.items()
+        }
+
+
+def pause_ends_ms(tape: Tape, recorded: Recorded) -> list[int]:
+    """Where each of the tape's pauses ends in the recorded video.
+
+    VHS's progress lines carry the time each command started. Hidden stretches are left
+    out, and the result is scaled to the video's real length, since VHS's frame rate
+    drifts a little.
+    """
+    progress = _Progress(tape.commands, [line for line in recorded.log if is_progress(line)])
+    progress.check()
+    visible_before, total = progress.visible_seconds()
+    scale = recorded.info.duration_ms / (total * 1000) if total else 1.0
     ends = []
-    for pause in pauses:
+    for pause in tape.pauses:
         after = pause.command + 1
-        seconds = visible_before[after] if after < len(commands) else total
+        seconds = visible_before[after] if after < len(tape.commands) else total
         ends.append(round(seconds * 1000 * scale))
     return ends
 
 
-def plan_stills(
-    pauses: Sequence[Pause],
-    ends_ms: Sequence[int],
-    freezes: Sequence[tuple[int, int | None]],
-    frame_rate: float,
-) -> tuple[list[Insert], list[Pause]]:
-    """Frames to repeat for each pause, and the pauses that were not still.
+@dataclass(frozen=True)
+class _Progress:
+    """VHS's progress lines for a tape's command keywords."""
 
-    ``freezes`` are the video's still stretches in milliseconds (end ``None``: until the
-    end). A pause counts as still when one stretch covers its last ``STILL_MS``, allowing
-    ``TOLERANCE_MS`` for the estimated end.
+    commands: Sequence[str]
+    printed: list[LogLine]
+
+    def check(self) -> None:
+        """Fail unless VHS printed every command, in order."""
+        for index, keyword in enumerate(self.commands):
+            printed = self.printed[index].text.split(maxsplit=1)[0] if index < len(self.printed) else None
+            if printed != keyword:
+                raise RenderError(
+                    "could not follow VHS's progress output to find the pauses",
+                    hint="Build without --fast.",
+                )
+
+    def visible_seconds(self) -> tuple[list[float], float]:
+        """Recorded seconds before each command starts, and in total; hidden time not counted."""
+        count = len(self.commands)
+        starts = [line.at for line in self.printed[:count]]
+        end = self.printed[count].at if len(self.printed) > count else starts[-1]
+        visible_before: list[float] = []
+        recorded, visible, started = 0.0, False, False
+        for index, keyword in enumerate(self.commands):
+            if visible:
+                recorded += starts[index] - starts[index - 1]
+            visible_before.append(recorded)
+            if not started and keyword not in _SETTINGS:
+                started, visible = True, keyword != "Hide"  # recording starts after the settings
+            elif keyword in ("Hide", "Show"):
+                visible = keyword == "Show"
+        return visible_before, recorded + (end - starts[-1] if visible else 0.0)
+
+
+def plan_stills(tape: Tape, recorded: Recorded, jobs: JobWatch | None = None) -> Stills:
+    """Frames to repeat for each of the tape's pauses, and the pauses that were not still.
+
+    A pause counts as still when one still stretch covers its last ``STILL_MS``, allowing
+    ``TOLERANCE_MS`` for the estimated end, and no command its scene started still ran at
+    its end (see ``jobs``).
     """
+    frame_rate = recorded.info.frame_rate
     inserts: list[Insert] = []
     moving: list[Pause] = []
-    for pause, end in zip(pauses, ends_ms, strict=True):
+    for pause, end in zip(tape.pauses, pause_ends_ms(tape, recorded), strict=True):
         low, high = end - STILL_MS + TOLERANCE_MS, end - TOLERANCE_MS
-        if not any(start <= low and (stop is None or stop >= high) for start, stop in freezes):
+        if not any(start <= low and (stop is None or stop >= high) for start, stop in recorded.freezes):
             moving.append(pause)
         frame = int((end - STILL_MS / 2) * frame_rate / 1000)
         inserts.append(Insert(frame, round((pause.planned_ms - SETTLE_MS) * frame_rate / 1000)))
-    return inserts, moving
+    busy = jobs.busy_pauses(tape.pauses) if jobs else []
+    moving += [pause for pause in busy if pause not in moving]
+    return Stills(frame_rate, tuple(inserts), tuple(moving))
 
 
 def running_command(vhs_pid: int, proc: Path = Path("/proc")) -> int | None:
@@ -128,29 +178,74 @@ def running_command(vhs_pid: int, proc: Path = Path("/proc")) -> int | None:
     runs, or it cannot be told (no ``/proc``, the shell not found). The shell is the
     child of VHS's ttyd.
     """
-    parents: dict[int, int] = {}
-    names: dict[int, str] = {}
-    stats: dict[int, list[str]] = {}
-    for entry in proc.glob("[0-9]*/stat"):
+    processes = _Processes.read(proc)
+    shell = processes.shell_under(vhs_pid)
+    if shell is None or shell.foreground in (shell.group, -1):
+        return None
+    if not _line_mode(proc / str(shell.pid) / "fd" / "0"):
+        return None
+    return shell.foreground
+
+
+@dataclass(frozen=True)
+class _Process:
+    """A process in ``/proc``: pid, name and the ``stat`` fields after the name."""
+
+    pid: int
+    name: str
+    fields: list[str]
+
+    @classmethod
+    def read(cls, stat: Path) -> _Process | None:
+        """The process whose ``stat`` file this is; None when it cannot be read (it ended)."""
         try:
-            text = entry.read_text(encoding="utf-8", errors="replace")
+            text = stat.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            continue
+            return None
         name_end = text.rfind(")")
-        fields = text[name_end + 2 :].split()
-        pid = int(entry.parent.name)
-        names[pid], parents[pid], stats[pid] = text[text.find("(") + 1 : name_end], int(fields[1]), fields
-    ttyd = next(
-        (pid for pid, name in names.items() if name == "ttyd" and _descends(pid, vhs_pid, parents)), None
-    )
-    shell = next((pid for pid, parent in parents.items() if parent == ttyd), None)
-    if shell is None:
-        return None
-    # After the name: state, ppid, pgrp, session, tty_nr, tpgid.
-    group, foreground = int(stats[shell][2]), int(stats[shell][5])
-    if foreground in (group, -1) or not _line_mode(proc / str(shell) / "fd" / "0"):
-        return None
-    return foreground
+        return cls(int(stat.parent.name), text[text.find("(") + 1 : name_end], text[name_end + 2 :].split())
+
+    # The fields: state, ppid, pgrp, session, tty_nr, tpgid, ...
+    @property
+    def parent(self) -> int:
+        """The parent's pid."""
+        return int(self.fields[1])
+
+    @property
+    def group(self) -> int:
+        """The process group."""
+        return int(self.fields[2])
+
+    @property
+    def foreground(self) -> int:
+        """The foreground process group of its terminal (-1 without one)."""
+        return int(self.fields[5])
+
+
+@dataclass(frozen=True)
+class _Processes:
+    """The processes in ``/proc``, by pid."""
+
+    by_pid: dict[int, _Process]
+
+    @classmethod
+    def read(cls, proc: Path) -> _Processes:
+        processes = (_Process.read(entry) for entry in proc.glob("[0-9]*/stat"))
+        return cls({process.pid: process for process in processes if process is not None})
+
+    def shell_under(self, vhs_pid: int) -> _Process | None:
+        """The shell VHS records: the child of the ``ttyd`` that VHS started."""
+        processes = self.by_pid.values()
+        ttyd = next((p.pid for p in processes if p.name == "ttyd" and vhs_pid in self._lineage(p)), None)
+        return next((p for p in processes if p.parent == ttyd), None)
+
+    def _lineage(self, process: _Process) -> Iterator[int]:
+        """The pids of ``process`` and its ancestors, up to (not including) init."""
+        pid = process.pid
+        while pid > 1:
+            yield pid
+            known = self.by_pid.get(pid)
+            pid = known.parent if known else 0
 
 
 def _line_mode(tty: Path) -> bool:
@@ -166,14 +261,6 @@ def _line_mode(tty: Path) -> bool:
         os.close(fd)
 
 
-def _descends(pid: int, ancestor: int, parents: Mapping[int, int]) -> bool:
-    while pid > 1:
-        if pid == ancestor:
-            return True
-        pid = parents.get(pid, 0)
-    return False
-
-
 class JobWatch:
     """Notes the command running in the recorded shell at each scene start and pause end.
 
@@ -187,25 +274,24 @@ class JobWatch:
         self._points = {p.command + 1 for p in pauses} | {p.scene_command for p in pauses}
         self._sample = sample
         self.jobs: dict[int, int | None] = {}
+        self._printed = 0
 
-    def __call__(self, index: int, vhs_pid: int) -> None:
-        """Progress line ``index`` was printed (the command it names is about to start)."""
-        if index in self._points:
-            self.jobs[index] = self._sample(vhs_pid)
+    def on_line(self, line: LogLine, vhs_pid: int) -> None:
+        """``on_line`` for :func:`narratty.render.media.run_vhs`: VHS printed ``line``.
+
+        Each progress line names the command that is about to start.
+        """
+        if not is_progress(line):
+            return
+        if self._printed in self._points:
+            self.jobs[self._printed] = self._sample(vhs_pid)
+        self._printed += 1
 
     def busy(self, pause: Pause) -> bool:
         """Whether a command this pause's scene started was still running at its end."""
         job = self.jobs.get(pause.command + 1)
         return job is not None and job != self.jobs.get(pause.scene_command)
 
-
-def shift_positions(
-    positions: Mapping[str, int], inserts: Sequence[Insert], frame_rate: float
-) -> dict[str, int]:
-    """Where positions (ms) in the recording land once the ``inserts`` are filled in."""
-    frame_ms = 1000 / frame_rate if frame_rate else 0.0
-    return {
-        label: position
-        + round(sum(insert.count for insert in inserts if insert.frame * frame_ms < position) * frame_ms)
-        for label, position in positions.items()
-    }
+    def busy_pauses(self, pauses: Sequence[Pause]) -> list[Pause]:
+        """The ``pauses`` that ended busy (see :meth:`busy`)."""
+        return [pause for pause in pauses if self.busy(pause)]

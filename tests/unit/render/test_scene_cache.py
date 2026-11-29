@@ -1,13 +1,16 @@
 """Keys for recordings that share scene state."""
 
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 
 from narratty.render import scene_cache
-from narratty.render.scene_cache import SceneCache, scene_keys, workspace_digest
+from narratty.render.scene_cache import SceneCache, ScenePositions, scene_keys, workspace_digest
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
+
+TWO_SCENES = MappingProxyType({"first": "first", "second": "second"})
 
 SPEC = """\
 end_card: false
@@ -49,7 +52,7 @@ def test_recording_is_shared_by_prefix_keys(tmp_path: Path) -> None:
     cache = SceneCache(tmp_path)
     video = tmp_path / "recording.mp4"
     video.write_bytes(b"video")
-    cache.put({"first": "first", "second": "second"}, video, {"first": 100, "second": 2000}, 4000)
+    cache.put(TWO_SCENES, video, ScenePositions({"first": 100, "second": 2000}, 4000))
     first, second = cache.get("first"), cache.get("second")
     assert first is not None and second is not None
     assert [part.video for part in first.parts] == [part.video for part in second.parts]
@@ -65,7 +68,7 @@ def test_reused_scenes_keep_their_footage_and_fresh_scenes_chain_onto_it(tmp_pat
     original = tmp_path / "original.mp4"
     original.write_bytes(b"original")
     keys = {"a": "a1", "b": "b1", "c": "c1"}
-    cache.put(keys, original, {"a": 100, "b": 2000, "c": 4000}, 6000)
+    cache.put(keys, original, ScenePositions({"a": 100, "b": 2000, "c": 4000}, 6000))
     base = cache.get("b1")
     assert base is not None
     before = (cache.root / "keys" / "a1.json").read_text(encoding="utf-8")
@@ -75,11 +78,9 @@ def test_reused_scenes_keep_their_footage_and_fresh_scenes_chain_onto_it(tmp_pat
     cache.put(
         {"a": "a1", "b": "b1", "c": "c2", "d": "d2"},
         fresh,
-        {"a": 100, "b": 2000, "c": 4000, "d": 5000},
-        7000,
+        ScenePositions({"a": 100, "b": 2000, "c": 4000, "d": 5000}, 7000),
         base=base,
-        video_starts_ms={"c": 700, "d": 1700},
-        video_end_ms=3700,
+        video_positions=ScenePositions({"c": 700, "d": 1700}, 3700),
     )
     assert (cache.root / "keys" / "a1.json").read_text(encoding="utf-8") == before
     assert cache.get("b1") == base, "a reused entry is not pointed at the joined video"
@@ -133,7 +134,7 @@ def test_prune_preserves_recordings_referenced_by_fresh_entries(tmp_path: Path) 
     cache = SceneCache(tmp_path)
     video = tmp_path / "recording.mp4"
     video.write_bytes(b"video")
-    cache.put({"first": "first", "second": "second"}, video, {"first": 0, "second": 2000}, 4000)
+    cache.put(TWO_SCENES, video, ScenePositions({"first": 0, "second": 2000}, 4000))
     old = time.time() - 1000
     os.utime(cache.root / "keys" / "first.json", (old, old))
     recording = cache.get("second")
@@ -238,7 +239,7 @@ def test_a_read_only_cache_still_returns_hits(tmp_path: Path, monkeypatch: pytes
     cache = SceneCache(tmp_path)
     video = tmp_path / "recording.mp4"
     video.write_bytes(b"video")
-    cache.put({"first": "first", "second": "second"}, video, {"first": 0, "second": 2000}, 4000)
+    cache.put(TWO_SCENES, video, ScenePositions({"first": 0, "second": 2000}, 4000))
 
     def read_only(self: Path, *args: object, **kwargs: object) -> None:
         raise PermissionError(13, "Read-only file system", str(self))
@@ -266,7 +267,7 @@ def test_a_failed_write_leaves_no_partial_file(tmp_path: Path, monkeypatch: pyte
 
     monkeypatch.setattr(scene_cache.shutil, "copyfile", full_disk)
     with pytest.raises(OSError, match="No space"):
-        cache.put({"first": "first", "second": "second"}, video, {"first": 0, "second": 2000}, 4000)
+        cache.put(TWO_SCENES, video, ScenePositions({"first": 0, "second": 2000}, 4000))
     assert list((cache.root / "videos").iterdir()) == []
 
 

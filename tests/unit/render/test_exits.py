@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from narratty.errors import CommandError, ExitCode
-from narratty.render.cast import record
+from narratty.render.cast import ShellSetup, record
 from narratty.render.exits import Exit, Typed, assign, check, parse_log, problems, typed_commands
 from narratty.render.script import build_script, prompt_setup
 from narratty.render.shell_hooks import exit_hook
@@ -204,7 +204,7 @@ def test_hook_logs_real_shells(shell: str, tmp_path: Path, monkeypatch: pytest.M
     log = tmp_path / "exit's.log"
     log.write_text("", encoding="utf-8")
     steps = build_script(spec, build_timeline(spec, {}), exit_log=log)
-    record(steps, terminal=spec.terminal, cwd=tmp_path, env=os.environ, title="T")
+    record(steps, terminal=spec.terminal, setup=ShellSetup(tmp_path, os.environ), title="T")
     entries = parse_log(log.read_text(encoding="utf-8"))
     assert [e for e in entries if not e.line.startswith("function ")] == [
         Exit(0, "true"),
@@ -236,7 +236,7 @@ def test_masked_runs_report_the_exit_code_of_what_ran(tmp_path: Path) -> None:
     log = tmp_path / "exits.log"
     log.write_text("", encoding="utf-8")
     steps = build_script(spec, build_timeline(spec, {}), exit_log=log)
-    recording = record(steps, terminal=spec.terminal, cwd=tmp_path, env=os.environ, title="T")
+    recording = record(steps, terminal=spec.terminal, setup=ShellSetup(tmp_path, os.environ), title="T")
     entries = parse_log(log.read_text(encoding="utf-8"))
     assert [e.status for e in entries if not e.line.startswith("function ")] == [1, 3]
     assert problems(spec, entries) == [f"scene 'shown': `{typed_commands(spec)[0].line}` exited with 1"], (
@@ -320,7 +320,7 @@ def test_hidden_clear_with_a_real_shell(tmp_path: Path) -> None:
     log = tmp_path / "exits.log"
     log.write_text("", encoding="utf-8")
     steps = build_script(spec, build_timeline(spec, {}), exit_log=log)
-    record(steps, terminal=spec.terminal, cwd=tmp_path, env=os.environ, title="T")
+    record(steps, terminal=spec.terminal, setup=ShellSetup(tmp_path, os.environ), title="T")
     check(spec, log)
     assert "s3cret" not in log.read_text(encoding="utf-8")
 

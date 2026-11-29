@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from narratty.build import WorkspaceOptions, build
+from narratty.build import BuildOptions, WorkspaceOptions, build
 from narratty.render import media
 
 pytestmark = [
@@ -38,7 +38,7 @@ def _spec(tmp_path: Path, body: str, head: str = HEAD + END_CARD) -> Path:
 
 def _build(spec: Path, max_drift: float = 0.2, **options: object) -> Path:
     workspace = WorkspaceOptions(mode="rw")
-    result = build(spec, workspace=workspace, max_drift=max_drift, **options)  # type: ignore[arg-type]
+    result = build(spec, options=BuildOptions(workspace=workspace, max_drift=max_drift, **options))  # type: ignore[arg-type]
     info = media.probe(result.output)
     assert info.has_video and info.has_audio
     return result.output
@@ -120,7 +120,9 @@ def test_fast_fills_long_pauses(tmp_path: Path) -> None:
 
 def test_draft_needs_no_voice(tmp_path: Path) -> None:
     body = "scenes:\n  - id: a\n    narration: A draft check.\n    actions: [{run: echo hi}]\n"
-    result = build(_spec(tmp_path, body), workspace=WorkspaceOptions(mode="rw"), draft=True)
+    result = build(
+        _spec(tmp_path, body), options=BuildOptions(workspace=WorkspaceOptions(mode="rw"), draft=True)
+    )
     assert result.output.name.endswith(".draft.mp4") and result.output.is_file()
 
 

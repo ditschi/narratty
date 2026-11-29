@@ -6,7 +6,7 @@ from pathlib import Path
 
 from narratty.render import browser, slides
 from narratty.render.overlays import frame_px, images, page_overlays, planned_times, resolve, schedule
-from narratty.render.player import player_page
+from narratty.render.player import PlayerPage
 from narratty.render.script import build_script
 from narratty.render.tape import generate_tape
 from narratty.spec.loader import parse_spec
@@ -58,7 +58,7 @@ def test_frame_text_sits_where_a_slide_title_starts(tmp_path: Path) -> None:
     spec = _spec()
     (image,) = images(spec, schedule(spec, _times(spec)), tmp_path)
     assert (image.x, image.y) == ("48", "(52-h)/2"), "51 of 1280 px at 1200 px wide; centred in the band"
-    (data,) = page_overlays(schedule(spec, _times(spec)), spec.terminal, frame_px(spec))
+    (data,) = page_overlays(schedule(spec, _times(spec)), spec)
     assert (data["position"], data["band"], data["margin"]) == ("frame", 4.333, 3.984)
 
 
@@ -87,10 +87,10 @@ def test_slides_leave_the_band_empty(tmp_path: Path) -> None:
 def test_cast_page_band(tmp_path: Path) -> None:
     audio = tmp_path / "a.mp3"
     audio.write_bytes(b"")
-    page = player_page("T", "{}", audio, band={"height": 4.333, "color": "#282a36"})
+    page = PlayerPage("T", "{}", audio, band={"height": 4.333, "color": "#282a36"}).render()
     assert '<div id="band" style="height:4.333cqw;background:#282a36;"></div><div id="player">' in page
     assert "getComputedStyle" not in page
-    unknown = player_page("T", "{}", audio, band={"height": 4.333, "color": None})
+    unknown = PlayerPage("T", "{}", audio, band={"height": 4.333, "color": None}).render()
     assert '"#player .ap-player"' in unknown, "takes the player's background"
 
 

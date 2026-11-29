@@ -11,6 +11,7 @@ from narratty.spec.loader import parse_spec
 from narratty.spec.model import Spec
 from narratty.sync import (
     Overrun,
+    RecordedScenes,
     linear_starts,
     narration_starts,
     overruns,
@@ -95,14 +96,14 @@ def test_scene_ends_are_the_next_visible_start() -> None:
 def test_no_overrun_when_the_scenes_fit() -> None:
     starts = {"talk": 0, "after": 3500, "quiet": 6500}
     wanted = narration_starts(_timeline(), starts)
-    assert overruns(_timeline(), starts, 7500, wanted, wanted) == []
+    assert overruns(_timeline(), RecordedScenes(starts, 7500), wanted, wanted) == []
 
 
 def test_a_scene_recorded_shorter_than_planned_clips_its_narration() -> None:
     # Dropped frames: talk lasted 2.5 s in the video instead of 3.5 s.
     starts = {"talk": 0, "after": 2500, "quiet": 5500}
     wanted = narration_starts(_timeline(), starts)
-    [found] = overruns(_timeline(), starts, 6500, wanted, wanted)
+    [found] = overruns(_timeline(), RecordedScenes(starts, 6500), wanted, wanted)
     assert found == Overrun("talk", 500, 3000, 3500, 2500)
     assert found.describe() == "talk (0.50s over: scene recorded 1.00s shorter than planned)"
     assert too_far([found], 0.10) == [found]
@@ -113,7 +114,7 @@ def test_a_clip_pushed_back_by_the_one_before_says_so() -> None:
     starts = {"talk": 0, "after": 3500, "quiet": 5000}
     wanted = {"talk": 0, "after": 4000}
     placed = {"talk": 0, "after": 4800}
-    [found] = overruns(_timeline(), starts, 6000, placed, wanted)
+    [found] = overruns(_timeline(), RecordedScenes(starts, 6000), placed, wanted)
     assert found.scene_id == "after" and found.pushed_ms == 800
     assert "late after the previous narration" in found.cause
 

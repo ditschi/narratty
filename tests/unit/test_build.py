@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import json
 import subprocess
+from dataclasses import astuple, dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from narratty.build import (
+    BuildOptions,
     BuildResult,
     CastOutputs,
     Plan,
+    RecordingSite,
+    RenderOptions,
     default_output,
     place_clips,
     place_clips_at,
@@ -24,6 +28,7 @@ from narratty.render import media
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
 from narratty.tts.synth import Clip
+from narratty.workspace import PreparedWorkspace
 
 
 @pytest.mark.parametrize(
@@ -112,7 +117,8 @@ def test_environment_bridge_natively(tmp_path: Path, monkeypatch: pytest.MonkeyP
     from contextlib import contextmanager
 
     from narratty.build import environment_bridge
-    from narratty.environment import Session
+    from narratty.env_provide import Provision
+    from narratty.environment import EngineClient, Session
     from narratty.workspace import PreparedWorkspace
 
     started: list[dict[str, object]] = []
@@ -130,7 +136,9 @@ def test_environment_bridge_natively(tmp_path: Path, monkeypatch: pytest.MonkeyP
     with environment_bridge(_env_plan(tmp_path), workspace, None, logged.append) as bridge:
         assert bridge is not None
         assert bridge[:2] == ["podman", "exec"] and bridge[-1] == "env-1"
-    assert started[0]["with_agent"] is False and started[0]["engine"] == "podman"
+    provision, client = started[0]["provision"], started[0]["client"]
+    assert isinstance(provision, Provision) and isinstance(client, EngineClient)
+    assert provision.with_agent is False and client.engine == "podman"
     assert any("--runtime native" in line and "--no-env" in line for line in logged), (
         "a native run says why it still starts a container"
     )
@@ -171,21 +179,21 @@ class FakeMedia:
 
     def __init__(self, monkeypatch: pytest.MonkeyPatch, video_ms: int) -> None:
         self.mux_kwargs: dict[str, object] = {}
-        self.render_kwargs: dict[str, object] = {}
+        self.render_options: RenderOptions | None = None
         self.srt = ""
         monkeypatch.setattr("narratty.build.render_silent", self._render)
         monkeypatch.setattr(media, "probe", lambda path: media.MediaInfo(video_ms, True, True))
         monkeypatch.setattr(media, "mux", self._mux)
 
     def _render(
-        self, planned: Plan, video: Path, work: Path, workspace: Path, bridge: object = None, **kwargs: object
+        self, planned: Plan, video: Path, site: RecordingSite, options: RenderOptions | None = None
     ) -> None:
-        self.render_kwargs = kwargs
+        self.render_options = options
         video.write_bytes(b"mp4")
 
-    def _mux(self, video: Path, audio: Path, out: Path, **kwargs: object) -> None:
-        self.mux_kwargs = kwargs
-        subtitles = kwargs.get("subtitles")
+    def _mux(self, video: Path, audio: Path, out: Path, *, options: media.MuxOptions) -> None:
+        self.mux_kwargs = vars(options)
+        subtitles = options.subtitles
         if isinstance(subtitles, Path):
             self.srt = subtitles.read_text(encoding="utf-8")
         out.write_bytes(b"mp4")
@@ -204,7 +212,7 @@ def test_draft_build_burns_in_the_narration(tmp_path: Path, monkeypatch: pytest.
     spec.write_text(DRAFT_SPEC, encoding="utf-8")
     planned_ms = estimate_ms("Hello there.") + 500
     fake = FakeMedia(monkeypatch, planned_ms)
-    result = build(spec, draft=True, workspace=WorkspaceOptions("rw", allow_dirty=True))
+    result = build(spec, options=BuildOptions(draft=True, workspace=WorkspaceOptions("rw", allow_dirty=True)))
     assert result.output == tmp_path / "demo.draft.mp4"
     assert fake.mux_kwargs == {
         "subtitles": fake.mux_kwargs["subtitles"],
@@ -213,8 +221,23 @@ def test_draft_build_burns_in_the_narration(tmp_path: Path, monkeypatch: pytest.
         "fast": True,
         "band": 0,
     }
-    assert fake.render_kwargs["fast"] is True  # a draft fills its pauses with still frames
+    assert (
+        fake.render_options is not None and fake.render_options.fast is True
+    )  # a draft fills its pauses with still frames
     assert "Hello there." in fake.srt
+
+
+def _scene_cache_build(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fps: float) -> tuple[Plan, FakeMedia]:
+    """A planned two-scene build with media faked and the scene cache under ``tmp_path``."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    planned = _plan(workspace)
+    monkeypatch.setenv("NARRATTY_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setattr("narratty.build.plan", lambda *args, **kwargs: planned)
+    monkeypatch.setattr("narratty.build.build_track", lambda placements, *_: placements)
+    fake = FakeMedia(monkeypatch, 3000)
+    monkeypatch.setattr(media, "probe", lambda path: media.MediaInfo(3000, True, True, fps))
+    return planned, fake
 
 
 def test_build_scene_cache_reuses_prefix_and_invalidates_changed_input(
@@ -225,30 +248,24 @@ def test_build_scene_cache_reuses_prefix_and_invalidates_changed_input(
     from narratty.build import WorkspaceOptions, build
     from narratty.render.timelapse import Layout
 
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    planned = _plan(workspace)
-    monkeypatch.setenv("NARRATTY_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr("narratty.build.plan", lambda *args, **kwargs: planned)
-    monkeypatch.setattr("narratty.build.build_track", lambda placements, *_: placements)
-    fake = FakeMedia(monkeypatch, 3000)
-    monkeypatch.setattr(media, "probe", lambda path: media.MediaInfo(3000, True, True, 29.97))
+    planned, fake = _scene_cache_build(tmp_path, monkeypatch, 29.97)
     calls: list[dict[str, Any]] = []
 
-    def render(plan: Plan, video: Path, *args: Any, **kwargs: Any) -> Layout:
-        calls.append(kwargs)
-        video.write_bytes(b"joined" if kwargs["cached_prefix"] else b"video")
-        if kwargs["cached_prefix"]:
-            fresh = kwargs["fresh"]
+    def render(plan: Plan, video: Path, site: RecordingSite, options: RenderOptions) -> Layout:
+        assert options.reuse is not None, "the scene cache needs markers"
+        calls.append({"cached_prefix": options.cached_prefix, "replay_scenes": options.replay_scenes})
+        video.write_bytes(b"joined" if options.cached_prefix else b"video")
+        if options.cached_prefix:
+            fresh = options.reuse.fresh
             fresh.video = video.with_name("recording.mp4")
             fresh.video.write_bytes(b"fresh")
             fresh.positions = {"scene-b": 400, "cue-end": 1400}
         return Layout((), {"a": 0, "b": 2000}, {"a": 0, "b": 0}, {"end": 3000})
 
     monkeypatch.setattr("narratty.build.render_silent", render)
-    options = WorkspaceOptions("rw", allow_dirty=True)
-    build(planned.spec_path, scene_cache=True, workspace=options)
-    build(planned.spec_path, scene_cache=True, workspace=options)
+    options = BuildOptions(workspace=WorkspaceOptions("rw", allow_dirty=True), scene_cache=True)
+    build(planned.spec_path, options=options)
+    build(planned.spec_path, options=options)
     assert calls[0]["cached_prefix"] is None
     assert calls[1]["replay_scenes"] == frozenset({"a"})
     assert calls[1]["cached_prefix"] is not None
@@ -257,13 +274,14 @@ def test_build_scene_cache_reuses_prefix_and_invalidates_changed_input(
     videos = (SceneCache(tmp_path / "cache").root / "videos").glob("*.mp4")
     assert sorted(path.read_bytes() for path in videos) == [b"fresh", b"video"], "joins are not stored"
     assert [part.video.read_bytes() for part in calls[1]["cached_prefix"].parts] == [b"video"]
-    build(planned.spec_path, scene_cache=True, refresh_scene_cache=True, workspace=options)
+    build(planned.spec_path, options=replace(options, refresh_scene_cache=True))
     assert calls[2]["cached_prefix"] is None
     changed = planned.spec.scenes[0].model_copy(update={"pause_ms": 700})
     planned = replace(
         planned, spec=planned.spec.model_copy(update={"scenes": [changed, planned.spec.scenes[1]]})
     )
-    build(planned.spec_path, scene_cache=True, workspace=options)
+    monkeypatch.setattr("narratty.build.plan", lambda *args, **kwargs: planned)
+    build(planned.spec_path, options=options)
     assert calls[3]["cached_prefix"] is None
     assert fake.mux_kwargs["burn"] is False
 
@@ -275,14 +293,7 @@ def test_build_survives_a_scene_cache_it_cannot_write(
     from narratty.render.scene_cache import SceneCache
     from narratty.render.timelapse import Layout
 
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    planned = _plan(workspace)
-    monkeypatch.setenv("NARRATTY_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setattr("narratty.build.plan", lambda *args, **kwargs: planned)
-    monkeypatch.setattr("narratty.build.build_track", lambda placements, *_: placements)
-    FakeMedia(monkeypatch, 3000)
-    monkeypatch.setattr(media, "probe", lambda path: media.MediaInfo(3000, True, True, 30))
+    planned, _ = _scene_cache_build(tmp_path, monkeypatch, 30)
 
     def render(plan: Plan, video: Path, *args: Any, **kwargs: Any) -> Layout:
         video.write_bytes(b"video")
@@ -296,8 +307,7 @@ def test_build_survives_a_scene_cache_it_cannot_write(
     logs: list[str] = []
     result = build(
         planned.spec_path,
-        scene_cache=True,
-        workspace=WorkspaceOptions("rw", allow_dirty=True),
+        options=BuildOptions(workspace=WorkspaceOptions("rw", allow_dirty=True), scene_cache=True),
         log=logs.append,
     )
     assert result.output.name.endswith(".mp4")
@@ -305,7 +315,8 @@ def test_build_survives_a_scene_cache_it_cannot_write(
 
 
 def test_scene_cache_is_off_for_native_snapshots(tmp_path: Path) -> None:
-    from narratty.build import _scene_cache_plan
+    from narratty.build import Job
+    from narratty.pipeline.cache_plan import scene_cache_plan
     from narratty.workspace import PreparedWorkspace
 
     workspace = tmp_path / "workspace"
@@ -314,9 +325,8 @@ def test_scene_cache_is_off_for_native_snapshots(tmp_path: Path) -> None:
     snapshot = PreparedWorkspace(tmp_path / "snap" / "workspace", "snapshot", workspace, tmp_path / "snap")
     logs: list[str] = []
     work = tmp_path / "work"
-    plan = _scene_cache_plan(
-        planned, snapshot, tmp_path / "o.mp4", work, None, fast=False, refresh=False, log=logs.append
-    )
+    job = Job(planned, tmp_path / "o.mp4", RecordingSite(work, snapshot), logs.append)
+    plan = scene_cache_plan(job, BuildOptions())
     assert plan is None
     assert any("new path each build" in line for line in logs), logs
 
@@ -330,29 +340,40 @@ def test_subtitle_files_show_the_spec_text(tmp_path: Path, monkeypatch: pytest.M
         DRAFT_SPEC.replace("end_card: false", "end_card: false\nsubtitles: track"), encoding="utf-8"
     )
     fake = FakeMedia(monkeypatch, estimate_ms("Hello there.") + 500)
-    build(spec, draft=True, subtitles="files", workspace=WorkspaceOptions("rw", allow_dirty=True))
+    options = BuildOptions(draft=True, subtitles="files", workspace=WorkspaceOptions("rw", allow_dirty=True))
+    build(spec, options=options)
     assert fake.mux_kwargs["subtitles"] is None
     vtt = (tmp_path / "demo.draft.vtt").read_text(encoding="utf-8")
     assert vtt.startswith("WEBVTT") and "Hello there." in vtt
     assert (tmp_path / "demo.draft.srt").is_file()
 
 
-@pytest.mark.parametrize(("spec_mode", "override", "draft", "expected"), [
-    ("none", None, False, "none"),
-    ("track", None, False, "track"),
-    ("track", None, True, "burn"),
-    ("track", "files", True, "files"),
-])  # fmt: skip
-def test_subtitle_mode(
-    spec_mode: str, override: str | None, draft: bool, expected: str, tmp_path: Path
-) -> None:
+@dataclass(frozen=True)
+class SubtitleCase:
+    """The spec's subtitle mode, the --subtitles override and draft mode."""
+
+    spec_mode: str
+    override: str | None
+    draft: bool
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    (SubtitleCase("none", None, False), "none"),
+    (SubtitleCase("track", None, False), "track"),
+    (SubtitleCase("track", None, True), "burn"),
+    (SubtitleCase("track", "files", True), "files"),
+], ids=lambda value: "-".join(map(str, astuple(value))) if isinstance(value, SubtitleCase) else None,
+)  # fmt: skip
+def test_subtitle_mode(case: SubtitleCase, expected: str, tmp_path: Path) -> None:
     from dataclasses import replace
 
     from narratty.build import subtitle_mode
 
     planned = _plan(tmp_path)
-    planned = replace(planned, spec=planned.spec.model_copy(update={"subtitles": spec_mode}), draft=draft)
-    assert subtitle_mode(planned, override) == expected
+    planned = replace(
+        planned, spec=planned.spec.model_copy(update={"subtitles": case.spec_mode}), draft=case.draft
+    )
+    assert subtitle_mode(planned, case.override) == expected
 
 
 def test_narrations_use_the_clip_lengths(tmp_path: Path) -> None:
@@ -404,6 +425,11 @@ FAST_SPEC = (
 )
 
 
+def _site(work: Path, workspace: Path) -> RecordingSite:
+    """Record in ``work``, with the shell in ``workspace`` here."""
+    return RecordingSite(work, PreparedWorkspace(workspace, "rw", workspace))
+
+
 def _fast_render(
     tmp_path: Path, *, draft: bool, logs: list[str] | None = None, text: str = FAST_SPEC
 ) -> Path:
@@ -418,7 +444,12 @@ def _fast_render(
     work = tmp_path / "work"
     work.mkdir()
     video = tmp_path / "v.mp4"
-    render_silent(planned, video, work, tmp_path, fast=True, log=None if logs is None else logs.append)
+    render_silent(
+        planned,
+        video,
+        _site(work, tmp_path),
+        RenderOptions(fast=True, log=None if logs is None else logs.append),
+    )
     return video
 
 
@@ -432,7 +463,7 @@ def test_fast_render_repeats_frames_of_still_pauses(tmp_path: Path, monkeypatch:
 
 
 def test_cached_prefix_is_joined_to_fresh_scenes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from narratty.build import FreshFootage, plan, render_silent
+    from narratty.build import FreshFootage, SceneReuse, plan, render_silent
     from narratty.render.scene_cache import Footage, SceneRecording
 
     FakeVhs(monkeypatch, [])
@@ -458,12 +489,8 @@ def test_cached_prefix_is_joined_to_fresh_scenes(tmp_path: Path, monkeypatch: py
     layout = render_silent(
         planned,
         tmp_path / "silent.mp4",
-        work,
-        tmp_path,
-        cache_markers=True,
-        cached_prefix=previous,
-        replay_scenes=frozenset({"a"}),
-        fresh=fresh,
+        _site(work, tmp_path),
+        RenderOptions(reuse=SceneReuse(previous, frozenset({"a"}), fresh)),
     )
     assert layout is not None
     assert layout.scene_starts_ms["a"] == 300
@@ -500,20 +527,20 @@ def test_fast_render_places_cues_after_the_filled_pauses(
     fake = FakeVhs(monkeypatch, [(0, None)])
     monkeypatch.setattr(Path, "replace", lambda self, target: target)
     recorded: dict[str, dict[str, int]] = {}
-    shift = pauses.shift_positions
+    shift = pauses.Stills.shifted
 
-    def spy(positions: dict[str, int], *args: Any) -> dict[str, int]:
+    def spy(stills: pauses.Stills, positions: dict[str, int]) -> dict[str, int]:
         recorded["positions"] = dict(positions)
-        return shift(positions, *args)
+        return shift(stills, positions)
 
-    monkeypatch.setattr(pauses, "shift_positions", spy)
+    monkeypatch.setattr(pauses.Stills, "shifted", spy)
     spec = tmp_path / "demo.narratty.yaml"
     actions = "enter, {overlay: Before}, {hold: auto}, {overlay: After}]}]"
     spec.write_text(FAST_SPEC.replace("enter]}]", actions), encoding="utf-8")
     planned = dataclasses.replace(plan(spec, draft=True), draft=False)
     work = tmp_path / "work"
     work.mkdir()
-    layout = render_silent(planned, tmp_path / "v.mp4", work, tmp_path, fast=True)
+    layout = render_silent(planned, tmp_path / "v.mp4", _site(work, tmp_path), RenderOptions(fast=True))
     assert layout is not None and not layout.segments
     [(_, count)] = fake.repeated
     filled_ms = count * 40  # 25 fps
@@ -564,7 +591,7 @@ def test_a_scene_can_opt_in_to_fast(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     spec.write_text(FAST_SPEC.replace("{id: a,", "{id: a, fast: true,"), encoding="utf-8")
     planned = dataclasses.replace(plan(spec, draft=True), draft=False)
     (tmp_path / "work").mkdir()
-    render_silent(planned, tmp_path / "v.mp4", tmp_path / "work", tmp_path)
+    render_silent(planned, tmp_path / "v.mp4", _site(tmp_path / "work", tmp_path))
     assert fake.repeated, "filled without --fast"
 
 
@@ -646,7 +673,9 @@ def test_render_stretches_a_recording_that_dropped_frames(
     work = tmp_path / "work"
     work.mkdir()
     logs: list[str] = []
-    layout = render_silent(plan(spec, draft=True), tmp_path / "v.mp4", work, tmp_path, log=logs.append)
+    layout = render_silent(
+        plan(spec, draft=True), tmp_path / "v.mp4", _site(work, tmp_path), RenderOptions(log=logs.append)
+    )
     assert stretched == [pytest.approx(1.25)]
     assert any("dropped frames" in line for line in logs)
     assert layout is not None and set(layout.scene_starts_ms) == {"a", "b"}

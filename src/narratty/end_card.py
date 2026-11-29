@@ -9,6 +9,8 @@ The card is drawn by the terminal itself: the tape runs
 the logo, text and QR code in whatever size the terminal turned out to be.
 """
 
+# aihealth: disable=primitive_obsession -- draws on a terminal: cell counts, URLs and ANSI text are its data
+
 from __future__ import annotations
 
 import argparse
@@ -181,24 +183,29 @@ def _arrange(text: list[tuple[str, int]], cols: int, rows: int, url: str | None)
 
     None when that does not fit.
     """
-    text_width = max(visible for _, visible in text)
     if url is not None:
-        qr_width, qr_height = qr_size(url)
-        code = [(line, qr_width) for line in qr_lines(url)]
-        if qr_width + _GAP + text_width <= cols and len(text) <= qr_height <= rows:
-            offset = (qr_height - len(text)) // 2
-            side = [("", 0)] * offset + text + [("", 0)] * (qr_height - len(text) - offset)
-            pad = " " * _GAP
-            return _center(
-                [(q + pad + t, qr_width + _GAP + w) for (q, _), (t, w) in zip(code, side, strict=True)],
-                cols,
-                rows,
-            )
-        if max(qr_width, text_width) <= cols and qr_height + 1 + len(text) <= rows:
-            return _center([*code, ("", 0), *text], cols, rows)
-        return None
-    if text_width <= cols and len(text) <= rows:
+        return _with_qr(text, cols, rows, url)
+    if max(visible for _, visible in text) <= cols and len(text) <= rows:
         return _center(text, cols, rows)
+    return None
+
+
+def _with_qr(text: list[tuple[str, int]], cols: int, rows: int, url: str) -> str | None:
+    """``text`` with the QR code of ``url`` beside it, else above it; None when neither fits."""
+    text_width = max(visible for _, visible in text)
+    qr_width, qr_height = qr_size(url)
+    code = [(line, qr_width) for line in qr_lines(url)]
+    if qr_width + _GAP + text_width <= cols and len(text) <= qr_height <= rows:
+        offset = (qr_height - len(text)) // 2
+        side = [("", 0)] * offset + text + [("", 0)] * (qr_height - len(text) - offset)
+        pad = " " * _GAP
+        return _center(
+            [(q + pad + t, qr_width + _GAP + w) for (q, _), (t, w) in zip(code, side, strict=True)],
+            cols,
+            rows,
+        )
+    if max(qr_width, text_width) <= cols and qr_height + 1 + len(text) <= rows:
+        return _center([*code, ("", 0), *text], cols, rows)
     return None
 
 

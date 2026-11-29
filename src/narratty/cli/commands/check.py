@@ -1,5 +1,7 @@
 """``narratty check``: run a spec's commands and compare what they print with the doc."""
 
+# aihealth: disable=excess_arguments -- typer command: each parameter is one of its CLI options
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,40 +10,24 @@ import typer
 
 from narratty.cli.arguments import SpecArgument
 from narratty.cli.options import (
-    AllowDirtyOption,
-    AllowHostOption,
-    EnvImageOption,
+    DemoOptions,
+    DemoOptionsGroup,
     IgnoreExitOption,
     ImageOption,
-    KeepEnvOption,
-    KeepWorkspaceOption,
-    NetworkMode,
-    NetworkOption,
-    NoEnvOption,
     OfflineOption,
-    RebuildEnvOption,
     RuntimeOption,
-    WorkspaceMode,
-    WorkspaceModeOption,
     YesOption,
-    sandbox_request,
+    with_option_groups,
 )
 from narratty.runtime import Runtime
 
 
+@with_option_groups
 def check_command(
     spec: Path = SpecArgument,
     work_dir: Path | None = typer.Option(None, "--work-dir", help="Keep the exit log in this directory."),
     ignore_exit: bool = IgnoreExitOption,
-    workspace_mode: WorkspaceMode | None = WorkspaceModeOption,
-    keep_workspace: bool = KeepWorkspaceOption,
-    allow_dirty: bool = AllowDirtyOption,
-    network: NetworkMode | None = NetworkOption,
-    allow_host: list[str] | None = AllowHostOption,
-    env_image: str | None = EnvImageOption,
-    no_env: bool = NoEnvOption,
-    keep_env: bool = KeepEnvOption,
-    rebuild_env: bool = RebuildEnvOption,
+    demo: DemoOptions = DemoOptionsGroup,
     yes: bool = YesOption,
     offline: bool = OfflineOption,
     runtime: Runtime = RuntimeOption,
@@ -50,35 +36,28 @@ def check_command(
     """Run the commands as the video would, without recording it, and check their exit
     codes and output (expect_output, the output shown in Markdown console blocks)."""
     from narratty.build import check
-    from narratty.container import delegate
-    from narratty.environment import EnvironmentOptions
+    from narratty.cli.progress import exit_if_delegated, progress
+    from narratty.container import DelegateOptions, delegate
     from narratty.ui.console import err
 
     _ = offline  # no narration is synthesized; accepted like the other commands that run the demo
-    env = EnvironmentOptions(no_env, env_image, keep_env, rebuild_env)
-    request = sandbox_request(workspace_mode, keep_workspace, allow_dirty, network, allow_host, yes, env)
-    code = delegate(
-        "check",
-        spec,
-        runtime=runtime,
-        image=image,
-        work_dir=work_dir,
-        extra_args=["--ignore-exit"] if ignore_exit else [],
-        sandbox=request,
-        ignore_exit=ignore_exit,
-        voice=False,
+    request = demo.demo_request(yes)
+    exit_if_delegated(
+        delegate(
+            "check",
+            spec,
+            runtime=runtime,
+            image=image,
+            options=DelegateOptions(
+                work_dir=work_dir,
+                extra_args=["--ignore-exit"] if ignore_exit else [],
+                sandbox=request,
+                ignore_exit=ignore_exit,
+                voice=False,
+            ),
+        )
     )
-    if code is not None:
-        raise typer.Exit(code)
-
-    from narratty.spec.compile import located
-
-    with err.status("checking") as status, located(spec):
-
-        def log(message: str) -> None:
-            status.update(message)
-            err.print(f"[dim]{message}[/]", highlight=False, soft_wrap=True)
-
+    with progress(spec, "checking") as log:
         result = check(
             spec,
             work_dir=work_dir,

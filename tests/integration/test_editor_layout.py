@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from narratty.render.cast import record
+from narratty.render.cast import ShellSetup, record
 from narratty.render.script import build_script
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
@@ -45,7 +45,10 @@ def test_layout_actions_and_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyP
     spec = parse_spec(SPEC, tmp_path / "t.narratty.yaml")
     timeline = build_timeline(spec, {"run": 500})
     recording = record(
-        build_script(spec, timeline), terminal=spec.terminal, cwd=workspace, env=os.environ, title="T"
+        build_script(spec, timeline),
+        terminal=spec.terminal,
+        setup=ShellSetup(workspace, os.environ),
+        title="T",
     )
     assert "Explorer" in recording.cast and "Terminal" in recording.cast
     assert "Created with narratty" in recording.cast, "the end card is drawn after tmux exits"

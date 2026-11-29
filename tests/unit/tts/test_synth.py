@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from narratty.errors import MissingDependencyError
 from narratty.spec.loader import parse_spec
 from narratty.tts.base import VoiceInfo
 from narratty.tts.lexicon import Entry, Lexicon
-from narratty.tts.synth import synthesize_spec
+from narratty.tts.synth import SynthesisOptions, synthesize_spec
 from tests.helpers import write_tone
 
 SPEC = """\
@@ -32,6 +33,16 @@ scenes:
 """
 
 
+@dataclass
+class ToneEngine:
+    """The fake engine's state: whether it and its voice are there, and what it was asked to do."""
+
+    available: bool = True
+    installed: bool = True
+    spoken: list[str] = field(default_factory=list)
+    installs: list[str] = field(default_factory=list)
+
+
 class ToneProvider:
     """A provider whose 'speech' is a tone lasting 100 ms per word."""
 
@@ -39,29 +50,36 @@ class ToneProvider:
     concurrency = 1
 
     def __init__(self, *, available: bool = True, installed: bool = True) -> None:
-        self.available = available
-        self.installed = installed
-        self.spoken: list[str] = []
-        self.installs: list[str] = []
+        self.engine = ToneEngine(available, installed)
+
+    @property
+    def spoken(self) -> list[str]:
+        """The texts synthesized so far."""
+        return self.engine.spoken
+
+    @property
+    def installs(self) -> list[str]:
+        """The voices installed so far."""
+        return self.engine.installs
 
     def unavailable_reason(self) -> str | None:
-        return None if self.available else "tone engine missing"
+        return None if self.engine.available else "tone engine missing"
 
     def voices(self) -> list[VoiceInfo]:
-        return [VoiceInfo(self.name, "af_heart", "tone", "en", self.installed)]
+        return [VoiceInfo(self.name, "af_heart", "tone", "en", self.engine.installed)]
 
     def is_installed(self, voice: str) -> bool:
-        return self.installed
+        return self.engine.installed
 
     def install(self, voice: str, *, show_progress: bool = True) -> None:
-        self.installs.append(voice)
-        self.installed = True
+        self.engine.installs.append(voice)
+        self.engine.installed = True
 
     def model_version(self, voice: str) -> str:
         return "tone 1"
 
     def synthesize(self, text: str, voice: str, out: Path, options: Mapping[str, Any]) -> None:
-        self.spoken.append(text)
+        self.engine.spoken.append(text)
         write_tone(out, 100 * len(text.split()))
 
 
@@ -81,7 +99,10 @@ def test_second_run_is_served_from_cache(tmp_path: Path) -> None:
     provider = ToneProvider()
     seen: list[str] = []
     clips = synthesize_spec(
-        parse_spec(SPEC, Path("t.narratty.yaml")), provider, cache, on_clip=lambda c: seen.append(c.scene_id)
+        parse_spec(SPEC, Path("t.narratty.yaml")),
+        provider,
+        cache,
+        SynthesisOptions(on_clip=lambda c: seen.append(c.scene_id)),
     )
     assert all(c.cached for c in clips)
     assert provider.spoken == []
@@ -101,7 +122,10 @@ def test_changed_narration_only_resynthesizes_that_scene(tmp_path: Path) -> None
 def test_missing_voice_is_downloaded(tmp_path: Path) -> None:
     provider = ToneProvider(installed=False)
     synthesize_spec(
-        parse_spec(SPEC, Path("t.narratty.yaml")), provider, AudioCache(tmp_path), show_progress=False
+        parse_spec(SPEC, Path("t.narratty.yaml")),
+        provider,
+        AudioCache(tmp_path),
+        SynthesisOptions(show_progress=False),
     )
     assert provider.installs == ["af_heart"]
 
@@ -110,7 +134,10 @@ def test_offline_fails_before_synthesizing(tmp_path: Path) -> None:
     provider = ToneProvider(installed=False)
     with pytest.raises(MissingDependencyError, match="not installed") as raised:
         synthesize_spec(
-            parse_spec(SPEC, Path("t.narratty.yaml")), provider, AudioCache(tmp_path), download=False
+            parse_spec(SPEC, Path("t.narratty.yaml")),
+            provider,
+            AudioCache(tmp_path),
+            SynthesisOptions(download=False),
         )
     assert "voices pull af_heart" in (raised.value.hint or "")
     assert provider.spoken == []
@@ -127,12 +154,15 @@ def test_lexicon_changes_only_what_is_spoken(tmp_path: Path) -> None:
     spec = parse_spec(SPEC.replace("Hello   there.", "Edit .bazelrc there."), Path("t.narratty.yaml"))
     provider = ToneProvider()
     lexicon = Lexicon([Entry(".bazelrc", "dot bay zel R C", "spec")])
-    synthesize_spec(spec, provider, AudioCache(tmp_path), lexicon=lexicon)
+    synthesize_spec(spec, provider, AudioCache(tmp_path), SynthesisOptions(lexicon=lexicon))
     assert provider.spoken[0] == "Edit dot bay zel R C there."
     assert spec.scenes[1].narration == "Edit .bazelrc there."
     again = ToneProvider()
     clips = synthesize_spec(
-        spec, again, AudioCache(tmp_path), lexicon=Lexicon([Entry(".bazelrc", "dot bazel", "spec")])
+        spec,
+        again,
+        AudioCache(tmp_path),
+        SynthesisOptions(lexicon=Lexicon([Entry(".bazelrc", "dot bazel", "spec")])),
     )
     assert [c.cached for c in clips] == [False, True], "a changed respelling re-synthesizes that clip"
 
@@ -166,8 +196,7 @@ def test_missing_clips_are_synthesized_concurrently_in_scene_order(tmp_path: Pat
         parse_spec(SPEC, Path("t.narratty.yaml")),
         provider,
         AudioCache(tmp_path),
-        on_clip=lambda c: seen.append(c.scene_id),
-        log=logged.append,
+        SynthesisOptions(on_clip=lambda c: seen.append(c.scene_id), log=logged.append),
     )
     assert provider.peak == 2
     assert [c.scene_id for c in clips] == seen == ["intro", "outro"]
@@ -179,5 +208,7 @@ def test_nothing_is_logged_when_every_clip_is_cached(tmp_path: Path) -> None:
     cache = AudioCache(tmp_path)
     synthesize_spec(parse_spec(SPEC, Path("t.narratty.yaml")), ToneProvider(), cache)
     logged: list[str] = []
-    synthesize_spec(parse_spec(SPEC, Path("t.narratty.yaml")), ToneProvider(), cache, log=logged.append)
+    synthesize_spec(
+        parse_spec(SPEC, Path("t.narratty.yaml")), ToneProvider(), cache, SynthesisOptions(log=logged.append)
+    )
     assert logged == []

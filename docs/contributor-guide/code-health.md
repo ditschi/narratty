@@ -186,7 +186,15 @@ Mit zwei Configs (PR #71, Testcode ohne Primitive Obsession): Produktivcode **5.
 Mit aihealth v0.7.2 und einer Config mit `[[overrides]]` (gleiche Bewertung, ein Score):
 Repo-Score **7.29** (197 Dateien).
 
-Nachher: offen, die Refactorings in Richtung 10 warten auf die Freigabe des Owners.
+Nachher (PR #73, ein Refactoring-PR auf Wunsch des Owners; aihealth v0.7.2, strict): Repo-Score
+**10.00** (226 Dateien, 24.489 Codezeilen, Produktivcode und Tests), kein Fund. Verhalten
+unverändert (CLI-Hilfe, Schema, Kompilate, Tapes, Cache-Keys, Docker-Aufrufe gegen `main`
+verglichen; 1105 Unit-Tests grün). Große Module sind aufgeteilt (`build.py` → `narratty.pipeline`,
+`spec/model.py` → `base`/`actions`/`visuals`/`entries`, `spec/markdown/scenes.py` → zehn Module).
+Verbleibend: 22 begründete dateiweite Suppressions, 16 × Primitive Obsession (Module, die von Natur
+aus Text, Millisekunden, Bytes oder Rohwerte verarbeiten, sowie ein Fehlalarm bei `re.Match[str]`)
+und 6 × Excess Arguments in Typer-Befehlen, deren Parameter die CLI-Optionen sind (einmal zusätzlich
+Code Duplication für die gemeinsamen Optionsdeklarationen von `env shell` und `env up`).
 
 ### 8. Skills
 
