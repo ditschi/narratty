@@ -1178,8 +1178,9 @@ scenes:
 ### Tests and docs
 - `tests/unit/render/test_slides.py` covers the slide checks, the generated pages
   (pages, highlight, themes, images) and how slides are scheduled and composited.
-- `tests/unit/spec/test_markdown.py` covers tables, pauses, table pages, the `slide`
-  comment, inline code with the lexicon and `mermaid` fences.
+- `tests/unit/spec/test_markdown_media.py` covers tables, pauses and inline code with the
+  lexicon; `tests/unit/spec/test_markdown_slides.py` covers table pages, the `slide` comment
+  and `mermaid` fences.
 - Capture tests render a Mermaid slide and report a broken one, next to the existing
   browser tests that need Chromium (skipped without `mermaid.min.js`).
 - `docs/user-guide/markdown.md` gets a section per feature, which the Markdown example
