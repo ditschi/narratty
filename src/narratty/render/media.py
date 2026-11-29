@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from narratty.errors import MissingDependencyError, RenderError
+from narratty.render.vhs_errors import vhs_error
 
 if TYPE_CHECKING:
     from narratty.render.overlays import OverlayImage
@@ -23,10 +24,8 @@ if TYPE_CHECKING:
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
-def _run(
-    argv: Sequence[str], *, cwd: Path | None = None, env: Mapping[str, str] | None = None
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(argv), cwd=cwd, env=env, capture_output=True, text=True, check=False)  # noqa: S603
+def _run(argv: Sequence[str], *, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(list(argv), cwd=cwd, capture_output=True, text=True, check=False)  # noqa: S603
 
 
 def require(tool: str) -> str:
@@ -40,17 +39,24 @@ def require(tool: str) -> str:
     return path
 
 
-def _tail(result: subprocess.CompletedProcess[str], lines: int = 5) -> str:
+_TAIL_LINES = 5
+
+
+def _tail(result: subprocess.CompletedProcess[str]) -> str:
     output = (result.stderr or result.stdout or "").strip().splitlines()
-    return "\n".join(output[-lines:]) or "no output"
+    return "\n".join(output[-_TAIL_LINES:]) or "no output"
 
 
 def vhs_env(base: Mapping[str, str] | None = None) -> dict[str, str]:
     """Environment for VHS; Chromium's sandbox cannot run as root or in containers."""
     env = dict(os.environ if base is None else base)
-    if (hasattr(os, "geteuid") and os.geteuid() == 0) or env.get("NARRATTY_IN_CONTAINER"):
+    if _is_root() or env.get("NARRATTY_IN_CONTAINER"):
         env.setdefault("VHS_NO_SANDBOX", "true")
     return env
+
+
+def _is_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
 
 
 @dataclass(frozen=True)
@@ -114,65 +120,8 @@ def run_vhs(
                 if on_line is not None:
                     on_line(line, pid)
     except (subprocess.CalledProcessError, OSError):
-        from narratty.sh import error_in
-
-        text = "\n".join(line.text for line in log)
-        if message := error_in(text):
-            raise RenderError(message, scene=failed_scene(tape, text)) from None
-        if timeout := vhs_timeout(tape, text):
-            raise timeout from None
-        tail = "\n".join(line.text for line in log[-5:] if line.text) or "no output"
-        raise RenderError(
-            f"VHS failed:\n{tail}", hint=f"The tape is at {tape}; run `vhs {tape}` to debug."
-        ) from None
+        raise vhs_error(tape, log) from None
     return log
-
-
-_VHS_TIMEOUT = re.compile(r'timeout waiting for "(Line|Screen) ')
-_VHS_WAIT = re.compile(r"^Wait (\d+)ms ", re.MULTILINE)
-_TAPE_SCENE = re.compile(r"# scene: (\S+)")
-
-
-def failed_scene(tape: Path, log: str) -> str | None:
-    """The scene of the last ``Wait`` VHS ran, from its log and the tape's scene comments.
-
-    VHS echoes each command as it runs, ``Wait`` ones as ``Wait <ms>ms ...``; the tape
-    has one ``Wait+`` line for each, after the ``# scene:`` comment of its scene.
-    """
-    count = len(_VHS_WAIT.findall(log))
-    if not count:
-        return None
-    try:
-        lines = tape.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None
-    scene = None
-    for line in lines:
-        if found := _TAPE_SCENE.match(line):
-            scene = found.group(1)
-        elif line.startswith("Wait+"):
-            count -= 1
-            if count == 0:
-                return scene
-        elif line == "# end card":
-            scene = None
-    return None
-
-
-def vhs_timeout(tape: Path, log: str) -> RenderError | None:
-    """The error for a VHS ``Wait`` that timed out, naming its scene; None for other failures."""
-    from narratty.render.cast import wait_timeout
-
-    found = _VHS_TIMEOUT.search(log)
-    if found is None:
-        return None
-    waits = _VHS_WAIT.findall(log)
-    timeout_ms = int(waits[-1]) if waits else 0
-    pattern = None
-    if found.group(1) == "Screen":
-        rest = log[found.end() :].split('" to match ', 1)[0]
-        pattern = rest
-    return wait_timeout(timeout_ms, pattern, failed_scene(tape, log))
 
 
 def drift_hint(drift: float) -> str:
@@ -231,19 +180,9 @@ BURN_STYLE = (
 )
 
 
-def mux(
-    video: Path,
-    audio: Path,
-    out: Path,
-    *,
-    subtitles: Path | None = None,
-    burn: bool = False,
-    overlays: Sequence[OverlayImage] = (),
-    fast: bool = False,
-    band: int = 0,
-    runner: Runner = _run,
-) -> None:
-    """Combine the silent video with the narration track (AAC).
+@dataclass(frozen=True)
+class MuxOptions:
+    """What :func:`mux` adds to the narration and the picture.
 
     ``band`` adds that many pixels on top (``slides.frame``), filled with the picture's top
     rows: the terminal's background (two, as 4:2:0 video needs an even height).
@@ -251,58 +190,101 @@ def mux(
     ``subtitles`` (an SRT) becomes a soft subtitle track, or with ``burn`` is drawn
     into the picture. ``fast`` (drafts) scales the picture to half size and encodes it
     quickly. Burned subtitles, ``overlays`` and ``fast`` re-encode the video; otherwise
-    the video stream is copied as is. ffmpeg runs in the SRT's directory so the filter
-    graph only sees its plain file name.
+    the video stream is copied as is.
     """
-    from narratty.render.overlays import filter_graph
 
-    out.parent.mkdir(parents=True, exist_ok=True)
-    argv = [require("ffmpeg"), "-y", "-v", "error", "-i", str(video), "-i", str(audio)]
+    subtitles: Path | None = None
+    burn: bool = False
+    overlays: Sequence[OverlayImage] = ()
+    fast: bool = False
+    band: int = 0
+
+    @property
+    def burned(self) -> Path | None:
+        """The subtitles drawn into the picture, if any."""
+        return self.subtitles if self.burn else None
+
+    @property
+    def soft(self) -> Path | None:
+        """The subtitles that become their own track, if any."""
+        return None if self.burn else self.subtitles
+
+    @property
+    def reencodes(self) -> bool:
+        """Whether the picture goes through a filter graph instead of being copied."""
+        return self.burned is not None or bool(self.overlays) or self.fast or bool(self.band)
+
+    def filter_graph(self) -> tuple[list[str], str]:
+        """The filter graph's parts and the label of the picture it ends with."""
+        from narratty.render.overlays import filter_graph
+
+        graph, source = [], "0:v"
+        if self.band:
+            graph.append(
+                f"[0:v]split[vhs][edge];[edge]crop=iw:2:0:0,scale=iw:{self.band}[strip];"
+                f"[vhs]pad=iw:ih+{self.band}:0:{self.band}[padded];[padded][strip]overlay=0:0[framed]"
+            )
+            source = "framed"
+        if self.burned is not None:
+            graph.append(f"[{source}]subtitles={self.burned.name}:force_style='{BURN_STYLE}'[subs]")
+            source = "subs"
+        if self.overlays:
+            layered, source = filter_graph(self.overlays, 2, source)
+            graph.append(layered)
+        if self.fast:
+            # Last, so subtitles and overlays are drawn at full resolution.
+            graph.append(f"[{source}]scale=trunc(iw/4)*2:trunc(ih/4)*2[small]")
+            source = "small"
+        return graph, source
+
+
+def _looped_inputs(overlays: Sequence[OverlayImage]) -> list[str]:
+    """Each overlay image as an input, a still image looped only while shown."""
+    argv: list[str] = []
     for overlay in overlays:
-        # A still image, looped only while shown: frames queued from t=0 exhausted memory on long videos.
+        # Frames queued from t=0 exhausted memory on long videos.
         argv += [
             "-loop", "1",
             "-itsoffset", f"{overlay.start_ms / 1000:.3f}",
             "-t", f"{(overlay.end_ms - overlay.start_ms) / 1000:.3f}",
             "-i", str(overlay.path),
         ]  # fmt: skip
-    maps = ["-map", "1:a:0"]
+    return argv
+
+
+def _picture(options: MuxOptions) -> tuple[list[str], list[str]]:
+    """The picture's ``-map`` and codec arguments: copied as is, or through the filter graph."""
+    if not options.reencodes:
+        return ["-map", "0:v:0"], ["-c:v", "copy"]
+    graph, source = options.filter_graph()
+    fast = options.fast
+    return ["-map", f"[{source}]"], [
+        "-filter_complex", ";".join(graph),
+        "-c:v", "libx264", "-preset", "ultrafast" if fast else "medium",
+        "-crf", "28" if fast else "18", "-pix_fmt", "yuv420p",
+    ]  # fmt: skip
+
+
+def mux(
+    video: Path, audio: Path, out: Path, *, options: MuxOptions | None = None, runner: Runner = _run
+) -> None:
+    """Combine the silent video with the narration track (AAC), as ``options`` say.
+
+    ffmpeg runs in the SRT's directory so the filter graph only sees its plain file name.
+    """
+    options = options or MuxOptions()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    argv = [require("ffmpeg"), "-y", "-v", "error", "-i", str(video), "-i", str(audio)]
+    argv += _looped_inputs(options.overlays)
+    maps, video_codec = _picture(options)
+    maps += ["-map", "1:a:0"]
     # -shortest would also stop at the last subtitle, so a soft track ends at the video instead.
     length = ["-shortest"]
-    burn_subtitles = subtitles is not None and burn
-    if burn_subtitles or overlays or fast or band:
-        graph, source = [], "0:v"
-        if band:
-            graph.append(
-                f"[0:v]split[vhs][edge];[edge]crop=iw:2:0:0,scale=iw:{band}[strip];"
-                f"[vhs]pad=iw:ih+{band}:0:{band}[padded];[padded][strip]overlay=0:0[framed]"
-            )
-            source = "framed"
-        if subtitles is not None and burn:
-            graph.append(f"[{source}]subtitles={subtitles.name}:force_style='{BURN_STYLE}'[subs]")
-            source = "subs"
-        if overlays:
-            layered, source = filter_graph(overlays, 2, source)
-            graph.append(layered)
-        if fast:
-            # Last, so subtitles and overlays are drawn at full resolution.
-            graph.append(f"[{source}]scale=trunc(iw/4)*2:trunc(ih/4)*2[small]")
-            source = "small"
-        maps = ["-map", f"[{source}]", *maps]
-        video_codec = [
-            "-filter_complex", ";".join(graph),
-            "-c:v", "libx264", "-preset", "ultrafast" if fast else "medium",
-            "-crf", "28" if fast else "18", "-pix_fmt", "yuv420p",
-        ]  # fmt: skip
-    else:
-        maps = ["-map", "0:v:0", *maps]
-        video_codec = ["-c:v", "copy"]
-    if subtitles is not None and not burn:
-        argv += ["-i", str(subtitles)]
-        maps += ["-map", f"{2 + len(overlays)}:s:0"]
+    if options.soft is not None:
+        argv += ["-i", str(options.soft)]
+        maps += ["-map", f"{2 + len(options.overlays)}:s:0"]
         video_codec += ["-c:s", "mov_text"]
-        length = ["-t", f"{probe(video, runner=runner).duration_ms / 1000:.3f}"]
-    elif overlays:
+    if options.soft is not None or options.overlays:
         # The looped images are inputs too; the picture decides the length.
         length = ["-t", f"{probe(video, runner=runner).duration_ms / 1000:.3f}"]
     argv += [
@@ -311,6 +293,7 @@ def mux(
         *length, "-movflags", "+faststart",
         str(out),
     ]  # fmt: skip
+    subtitles = options.subtitles
     result = runner(argv, cwd=subtitles.parent) if subtitles is not None else runner(argv)
     if result.returncode != 0:
         raise RenderError(f"ffmpeg failed to mux {out}:\n{_tail(result)}")

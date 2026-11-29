@@ -930,16 +930,14 @@ def build(
             say(f"drawing {len(overlays)} overlays")
         from narratty.render.overlays import frame_px
 
-        media.mux(
-            silent,
-            track,
-            output,
+        options = media.MuxOptions(
             subtitles=srt,
             burn=mode == "burn",
             overlays=overlays,
             fast=planned.draft,
             band=frame_px(planned.spec),
         )
+        media.mux(silent, track, output, options=options)
         if mode == "files":
             SubtitleFiles.beside(output).write(cues)
         _export_artifacts(planned, ws.path, output, say)

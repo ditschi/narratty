@@ -183,9 +183,9 @@ class FakeMedia:
         self.render_kwargs = kwargs
         video.write_bytes(b"mp4")
 
-    def _mux(self, video: Path, audio: Path, out: Path, **kwargs: object) -> None:
-        self.mux_kwargs = kwargs
-        subtitles = kwargs.get("subtitles")
+    def _mux(self, video: Path, audio: Path, out: Path, *, options: media.MuxOptions) -> None:
+        self.mux_kwargs = vars(options)
+        subtitles = options.subtitles
         if isinstance(subtitles, Path):
             self.srt = subtitles.read_text(encoding="utf-8")
         out.write_bytes(b"mp4")
