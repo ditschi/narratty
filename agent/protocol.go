@@ -1,3 +1,5 @@
+// aihealth: disable=primitive_obsession -- the wire protocol: frames are bytes and fixed-width integers
+
 package main
 
 import (
