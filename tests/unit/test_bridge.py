@@ -9,7 +9,7 @@ from pathlib import Path
 from narratty import bridge
 from narratty.render.cast import record
 from narratty.render.script import HelperPlacement, build_script
-from narratty.render.tape import generate_tape
+from narratty.render.tape import TapeOptions, generate_tape
 from narratty.spec.loader import parse_spec
 from narratty.timeline import build_timeline
 
@@ -64,8 +64,7 @@ def test_remote_tape_leaves_the_environment_for_the_card() -> None:
         spec,
         build_timeline(spec, {}),
         Path("/out/v.mp4"),
-        python="py",
-        placement=HelperPlacement(bridged=True),
+        TapeOptions(python="py", placement=HelperPlacement(bridged=True)),
     )
     card = tape.split("# end card\n", 1)[1].splitlines()
     assert card[:5] == [

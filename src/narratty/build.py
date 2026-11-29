@@ -385,7 +385,7 @@ def render_silent(
     ``replay_scenes``; ``fresh`` then learns where that recording is and its markers.
     """
     from narratty.draft import FRAMERATE as DRAFT_FRAMERATE
-    from narratty.render.tape import FRAMERATE, build_tape, uses_fast
+    from narratty.render.tape import FRAMERATE, TapeOptions, build_tape, uses_fast
 
     tape_path = work / "scene.tape"
     filling = uses_fast(planned.spec, fast)
@@ -400,10 +400,7 @@ def render_silent(
         from dataclasses import replace
 
         timeline = replace(timeline, lead_in_ms=0)
-    tape = build_tape(
-        planned.spec,
-        timeline,
-        recording.resolve(),
+    options = TapeOptions(
         framerate=framerate,
         marks=marks,
         exit_log=(exit_log := fresh_exit_log(work, bridge)),
@@ -411,6 +408,7 @@ def render_silent(
         fast=fast,
         replay_scenes=replay_scenes,
     )
+    tape = build_tape(planned.spec, timeline, recording.resolve(), options)
     tape_path.write_text(tape.text, encoding="utf-8")
     vhs_log, jobs = _run_tape(planned, tape, tape_path, workspace, work, bridge, placement, filling=filling)
     collect_exit_log(bridge, exit_log, work)
