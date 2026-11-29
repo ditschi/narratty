@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from packaging.version import Version
 from pydantic import BaseModel, ValidationError
+from pydantic_core import ErrorDetails
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.error import MarkedYAMLError
@@ -78,11 +79,14 @@ def _hint(issues: list[Issue]) -> str | None:
     """How to fix ``issues``: quoting for YAML that does not parse, else the schema."""
     if issues and all("invalid YAML" in issue.message for issue in issues):
         return YAML_HINT
-    if issues and all(
-        issue.file is not None and issue.file.suffix in (".md", ".markdown") for issue in issues
-    ):
+    if issues and all(_in_markdown(issue) for issue in issues):
         return None  # a Markdown doc: the message says what to write, the schema does not
     return SCHEMA_HINT
+
+
+def _in_markdown(issue: Issue) -> bool:
+    """Whether ``issue`` is in a Markdown doc rather than in the spec."""
+    return issue.file is not None and issue.file.suffix in MARKDOWN_SUFFIXES
 
 
 def _field_names(model: type[BaseModel], seen: set[type[BaseModel]] | None = None) -> set[str]:
@@ -126,51 +130,63 @@ def position(data: Any, loc: tuple[int | str, ...]) -> tuple[int | None, int | N
     node = data
     for part in loc:
         try:
-            if isinstance(node, CommentedMap) and part in node:
-                row, col = node.lc.key(part)
-                node = node[part]
-            elif isinstance(node, CommentedSeq) and isinstance(part, int) and part < len(node):
-                row, col = node.lc.item(part)
-                node = node[part]
-            else:
-                break
+            match node, part:
+                case CommentedMap(), _ if part in node:
+                    row, col = node.lc.key(part)
+                case CommentedSeq(), int(index) if index < len(node):
+                    row, col = node.lc.item(index)
+                case _:
+                    break
+            node = node[part]
         except (KeyError, TypeError, AttributeError):  # pragma: no cover - defensive
             break
         line, column = row + 1, col + 1
     return line, column
 
 
-def _message(error: Any) -> str:
+def _message(error: ErrorDetails) -> str:
     kind = error["type"]
-    key = error["loc"][-1] if error["loc"] else ""
     if kind == "extra_forbidden":
-        message = f"unknown key {key!r}"
-        match = difflib.get_close_matches(str(key), _KNOWN_KEYS, n=1)
-        if match and match[0] == key:  # a key of another place, or of a newer narratty here
-            return (
-                f"{message} here; narratty {__version__} knows it only elsewhere, "
-                "so the spec may be meant for a newer narratty (or image)"
-            )
-        return f"{message} (did you mean {match[0]!r}?)" if match else message
+        return _unknown_key(error)
     if kind == "invalid_action":
-        given = error.get("input")
-        if isinstance(given, dict) and len(given) == 1:
-            name = str(next(iter(given)))
-            match = difflib.get_close_matches(name, ACTION_KEYS, n=1)
-            hint = f" (did you mean {match[0]!r}?)" if match else ""
-            return f"unknown action {name!r}{hint}"
-        return str(error["msg"])
+        return _unknown_action(error)
     if kind == "missing":
-        return f"missing required key {key!r}"
+        return f"missing required key {_key(error)!r}"
     msg = str(error["msg"])
     return msg.removeprefix("Value error, ")
+
+
+def _key(error: ErrorDetails) -> int | str:
+    return error["loc"][-1] if error["loc"] else ""
+
+
+def _unknown_key(error: ErrorDetails) -> str:
+    key = _key(error)
+    message = f"unknown key {key!r}"
+    match = difflib.get_close_matches(str(key), _KNOWN_KEYS, n=1)
+    if match and match[0] == key:  # a key of another place, or of a newer narratty here
+        return (
+            f"{message} here; narratty {__version__} knows it only elsewhere, "
+            "so the spec may be meant for a newer narratty (or image)"
+        )
+    return f"{message} (did you mean {match[0]!r}?)" if match else message
+
+
+def _unknown_action(error: ErrorDetails) -> str:
+    given = error.get("input")
+    if not (isinstance(given, dict) and len(given) == 1):
+        return str(error["msg"])
+    name = str(next(iter(given)))
+    match = difflib.get_close_matches(name, ACTION_KEYS, n=1)
+    hint = f" (did you mean {match[0]!r}?)" if match else ""
+    return f"unknown action {name!r}{hint}"
 
 
 def _strip_union_tags(loc: tuple[int | str, ...]) -> tuple[int | str, ...]:
     """Drop the discriminator tag Pydantic inserts for action unions (``…, 'hold', 'hold'``)."""
     out: list[int | str] = []
     for part in loc:
-        if out and part == out[-1] and isinstance(part, str):
+        if isinstance(part, str) and out[-1:] == [part]:
             continue
         out.append(part)
     return tuple(out)
@@ -184,11 +200,6 @@ def to_plain(value: Any) -> Any:
     if isinstance(value, str):
         return str(value)
     return value
-
-
-def _bullet(line: str) -> bool:
-    """True for a line that uses a Markdown bullet (``* item``) as a list marker."""
-    return line.lstrip().startswith("* ")
 
 
 def parse_spec(text: str, file: Path) -> Spec:
@@ -233,17 +244,24 @@ def _load_yaml(text: str, file: Path) -> dict[Any, Any]:
     try:
         data = yaml.load(text)
     except MarkedYAMLError as error:
-        mark = error.problem_mark
-        line = mark.line + 1 if mark is not None else None
-        column = mark.column + 1 if mark is not None else None
-        message = f"invalid YAML: {error.problem}"
-        lines = text.splitlines()
-        if line is not None and line <= len(lines) and _bullet(lines[line - 1]):
-            message = "invalid YAML: list items start with '- ', not '* ' ('*' starts an alias in YAML)"
-        raise SpecError(file, [Issue("", message, line, column)]) from error
+        raise SpecError(file, [_yaml_issue(error, text)]) from error
     if not isinstance(data, dict):
         raise SpecError(file, [Issue("", "the spec must be a YAML mapping with a 'scenes' list", 1, 1)])
     return data
+
+
+def _yaml_issue(error: MarkedYAMLError, text: str) -> Issue:
+    """Where and why ``text`` is not valid YAML."""
+    message = f"invalid YAML: {error.problem}"
+    mark = error.problem_mark
+    if mark is None:
+        return Issue("", message)
+    line = mark.line + 1
+    lines = text.splitlines()
+    # a Markdown bullet (``* item``) used as a list marker
+    if line <= len(lines) and lines[line - 1].lstrip().startswith("* "):
+        message = "invalid YAML: list items start with '- ', not '* ' ('*' starts an alias in YAML)"
+    return Issue("", message, line, mark.column + 1)
 
 
 def _implied(text: str, doc: Path) -> dict[Any, Any]:
@@ -264,63 +282,87 @@ def _implied(text: str, doc: Path) -> dict[Any, Any]:
     return implied_spec(data, doc)
 
 
-def _validation_issues(error: ValidationError, data: Any, prefix: tuple[int | str, ...] = ()) -> list[Issue]:
-    issues = []
-    for item in error.errors():
-        loc = (*prefix, *_strip_union_tags(tuple(item["loc"])))
-        issues.append(Issue(format_path(loc), _message(item), *position(data, loc)))
-    return issues
+@dataclass(frozen=True)
+class _Source:
+    """The spec's YAML as written (with line numbers) and its file: where issues are placed."""
+
+    data: dict[Any, Any]
+    file: Path
+
+    def issue(self, loc: tuple[int | str, ...], message: str) -> Issue:
+        """An issue at ``loc``, positioned in the YAML."""
+        return Issue(format_path(loc), message, *position(self.data, loc))
 
 
-def _expand_scenes(
-    raw_scenes: list[Any], data: dict[Any, Any], file: Path
-) -> tuple[list[Any], list[int | ExpandedScene]]:
-    """``raw_scenes`` with each ``markdown`` entry replaced by its scenes."""
-    from narratty.spec.markdown import EntryError, expand_entry
+def _validation_issues(
+    error: ValidationError, source: _Source, prefix: tuple[int | str, ...] = ()
+) -> list[Issue]:
+    return [
+        source.issue((*prefix, *_strip_union_tags(tuple(item["loc"]))), _message(item))
+        for item in error.errors()
+    ]
 
-    default: MarkdownNarration = "none" if data.get("narration") == "none" else "all"
+
+def _expand_scenes(source: _Source) -> tuple[list[Any], list[int | ExpandedScene]]:
+    """The spec's scenes with each ``markdown`` entry replaced by its scenes."""
+    default: MarkdownNarration = "none" if source.data.get("narration") == "none" else "all"
     scenes: list[Any] = []
     origins: list[int | ExpandedScene] = []
     issues: list[Issue] = []
-    for index, raw in enumerate(raw_scenes):
+    for index, raw in enumerate(source.data["scenes"]):
         if not (isinstance(raw, dict) and "markdown" in raw):
             scenes.append(to_plain(raw))
             origins.append(index)
             continue
         try:
-            entry = MarkdownEntry.model_validate(to_plain(raw))
-        except ValidationError as error:
-            issues += _validation_issues(error, data, ("scenes", index))
-            continue
-        path = file.parent / entry.markdown
-        if not path.is_file():
-            at: tuple[int | str, ...] = ("scenes", index, "markdown")
-            issues.append(Issue(format_path(at), f"no such file: {path}", *position(data, at)))
-            continue
-        try:
-            expanded = expand_entry(entry, path, entry.narration or default)
+            expanded = _expand_markdown(source, index, default)
         except SpecError as error:
-            issues += [issue if issue.file else _in_file(issue, error.file) for issue in error.issues]
-            continue
-        except EntryError as error:
-            at = ("scenes", index, *error.loc)
-            issues.append(Issue(format_path(at), error.message, *position(data, at)))
+            issues += error.issues
             continue
         scenes += [scene.data for scene in expanded]
         origins += expanded
     if issues:
-        raise SpecError(file, issues)
+        raise SpecError(source.file, issues)
     return scenes, origins
+
+
+def _expand_markdown(source: _Source, index: int, default: MarkdownNarration) -> list[ExpandedScene]:
+    """The scenes of the ``markdown`` entry ``scenes[index]``; its problems raise :class:`SpecError`."""
+    from narratty.spec.markdown import EntryError, expand_entry
+
+    try:
+        entry = MarkdownEntry.model_validate(to_plain(source.data["scenes"][index]))
+    except ValidationError as error:
+        raise SpecError(source.file, _validation_issues(error, source, ("scenes", index))) from error
+    path = source.file.parent / entry.markdown
+    if not path.is_file():
+        raise SpecError(source.file, [source.issue(("scenes", index, "markdown"), f"no such file: {path}")])
+    try:
+        return expand_entry(entry, path, entry.narration or default)
+    except SpecError as error:
+        issues = [issue if issue.file else _in_file(issue, error.file) for issue in error.issues]
+        raise SpecError(source.file, issues) from error
+    except EntryError as error:
+        raise SpecError(source.file, [source.issue(("scenes", index, *error.loc), error.message)]) from error
 
 
 def _in_file(issue: Issue, file: Path) -> Issue:
     return Issue(issue.path, issue.message, issue.line, issue.column, file)
 
 
-def _scene_issue(item: Any, origins: list[int | ExpandedScene], data: Any) -> Issue:
+def _scene_index(loc: tuple[int | str, ...]) -> int | None:
+    """The index of the scene ``loc`` points into, if any."""
+    match loc:
+        case ("scenes", int(index), *_):
+            return index
+    return None
+
+
+def _scene_issue(item: ErrorDetails, origins: list[int | ExpandedScene], source: _Source) -> Issue:
     """An issue of the expanded spec, positioned where the scene was written."""
     loc = _strip_union_tags(tuple(item["loc"]))
-    origin = origins[loc[1]] if len(loc) > 1 and loc[0] == "scenes" and isinstance(loc[1], int) else None
+    index = _scene_index(loc)
+    origin = origins[index] if index is not None else None
     if isinstance(origin, int):
         loc = ("scenes", origin, *loc[2:])
     elif origin is not None:
@@ -328,7 +370,7 @@ def _scene_issue(item: Any, origins: list[int | ExpandedScene], data: Any) -> Is
         rest = format_path(loc[2:])
         path = f"scene {scene_id!r}" + (f": {rest}" if rest else "")
         return Issue(path, _message(item), origin.line, None, origin.file)
-    return Issue(format_path(loc), _message(item), *position(data, loc))
+    return source.issue(loc, _message(item))
 
 
 def parse_document(text: str, file: Path) -> Document:
@@ -338,35 +380,36 @@ def parse_document(text: str, file: Path) -> Document:
     """
     data = _load_yaml(text, file)
     check_required_version(data, file)
+    source = _Source(data, file)
     plain = to_plain(data)
     origins: list[int | ExpandedScene] = []
     if isinstance(data.get("scenes"), list):
-        plain["scenes"], origins = _expand_scenes(data["scenes"], data, file)
-    _embed_slide_css(plain, data, file)
+        plain["scenes"], origins = _expand_scenes(source)
+    _embed_slide_css(plain, source)
     try:
         return Document(Spec.model_validate(plain), data, origins)
     except ValidationError as error:
-        issues = [_scene_issue(item, origins, data) for item in error.errors()]
+        issues = [_scene_issue(item, origins, source) for item in error.errors()]
         raise SpecError(file, issues) from error
 
 
-def _embed_slide_css(plain: dict[str, Any], data: Any, file: Path) -> None:
+def _embed_slide_css(plain: dict[str, Any], source: _Source) -> None:
     """``slides.css`` read from its file into a ``data:`` URL, so sandboxed runs have it too."""
     slides = plain.get("slides")
     if not isinstance(slides, dict):
         return
     css = slides.get("css")
-    if not isinstance(css, str) or not css or css.startswith("data:"):
+    if not isinstance(css, str):
         return
-    path = file.parent / css
+    if not css or css.startswith("data:"):  # nothing to read
+        return
     try:
-        content = path.read_bytes()
+        content = (source.file.parent / css).read_bytes()
     except OSError as error:
-        line, column = position(data, ("slides", "css"))
         message = f"cannot read {css}: {error.strerror or error}"
-        raise SpecError(file, [Issue("slides.css", message, line, column)]) from error
+        raise SpecError(source.file, [source.issue(("slides", "css"), message)]) from error
     slides["css"] = "data:text/css;base64," + base64.b64encode(content).decode("ascii")
-    data["slides"]["css"] = slides["css"]  # the compiled spec a container gets is written from this
+    source.data["slides"]["css"] = slides["css"]  # the compiled spec a container gets is written from this
 
 
 def read_spec_text(path: Path) -> str:
