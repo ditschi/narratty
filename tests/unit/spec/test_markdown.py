@@ -1018,7 +1018,7 @@ $ pip install tally
 def test_control_in_a_real_shell(tmp_path: Path, unmask: bool) -> None:
     from narratty.build import unmasked
     from narratty.render import exits, outputs
-    from narratty.render.cast import record
+    from narratty.render.cast import ShellSetup, record
 
     (tmp_path / "doc.md").write_text(REAL, encoding="utf-8")
     spec = parse_document(
@@ -1029,13 +1029,13 @@ def test_control_in_a_real_shell(tmp_path: Path, unmask: bool) -> None:
     log = tmp_path / "exits.log"
     log.write_text("", encoding="utf-8")
     steps = build_script(spec, build_timeline(spec, {}), exit_log=log)
-    recording = record(steps, terminal=spec.terminal, cwd=tmp_path, env=os.environ, title="T", fast=True)
+    cast = record(steps, terminal=spec.terminal, setup=ShellSetup(tmp_path, os.environ), title="T", fast=True)
     entries = exits.parse_log(log.read_text(encoding="utf-8"))
     assert [entry.status for entry in entries] == [130, 0, 0, 0], "the server is stopped with C-c"
     assert exits.problems(spec, entries) == []
-    printed = {item.line: outputs.plain_lines(item.output, "$ ") for item in recording.submitted}
+    printed = {item.line: outputs.plain_lines(item.output, "$ ") for item in cast.submitted}
     if unmask:
-        assert outputs.problems(spec, recording.submitted) == [], "check sees all of the output"
+        assert outputs.problems(spec, cast.submitted) == [], "check sees all of the output"
         assert printed["seq 5"] == ["1", "2", "3", "4", "5"]
     else:
         trimmed = next(lines for line, lines in printed.items() if "seq 5" in line)

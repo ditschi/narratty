@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 def record_cast(planned: Plan, site: RecordingSite, *, fast: bool) -> Recording:
     """Play the script in a pseudo-terminal; the exit log ends up in the work directory."""
     from narratty.bridge import shim_env
-    from narratty.render.cast import record
+    from narratty.render.cast import ShellSetup, record
     from narratty.render.overlays import frame_px
     from narratty.render.script import build_script
 
@@ -33,11 +33,9 @@ def record_cast(planned: Plan, site: RecordingSite, *, fast: bool) -> Recording:
     recording = record(
         build_script(spec, planned.timeline, exit_log=exit_log, placement=placement),
         terminal=spec.terminal.model_copy(update={"height": spec.terminal.height - frame_px(spec)}),
-        cwd=site.workspace.path,
-        env=env,
+        setup=ShellSetup(site.workspace.path, env, placement.shell(spec)),
         title=spec.meta.title,
         fast=fast,
-        shell=placement.shell(spec),
     )
     collect_exit_log(site.bridge, exit_log, site.work)
     return recording
