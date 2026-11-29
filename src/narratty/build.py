@@ -1068,7 +1068,7 @@ def build_cast(
     ``fast`` skips the rest of a long pause once the output has been quiet for a moment.
     ``ignore_exit`` as in :func:`build`.
     """
-    from narratty.render.player import CUSTOM_THEME, player_page, player_theme
+    from narratty.render.player import CUSTOM_THEME, PlayerPage, player_theme
 
     say = log or (lambda _message: None)
     outputs = CastOutputs((output or default_output(spec_path, ".html")).resolve())
@@ -1109,7 +1109,7 @@ def build_cast(
             scheduled = browser.without_frame_titles(browser.schedule(spec, times), shown)
             shots = browser.shoot(spec, scheduled, ws.path, work / "browser")
             views = browser.page_views(shots, spec.terminal, frame_px(spec))
-        page = player_page(
+        page = PlayerPage(
             spec.meta.title,
             recording.cast,
             outputs.audio,
@@ -1119,7 +1119,7 @@ def build_cast(
             overlays=overlays,
             browsers=views,
             band=_page_band(spec),
-        )
+        ).render()
         outputs.page.write_text(page, encoding="utf-8")
         _export_artifacts(planned, ws.path, outputs.page, say)
         check_exits(planned, work, outputs.page, ignore_exit=ignore_exit)

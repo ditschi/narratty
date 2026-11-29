@@ -11,6 +11,7 @@ import base64
 import html
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
 
 from narratty.spec.model import TerminalColors
@@ -166,47 +167,52 @@ def _band_html(band: Mapping[str, object] | None) -> str:
     return f'<div id="band" style="height:{band["height"]}cqw;{color}"></div>'
 
 
-def player_page(
-    title: str,
-    cast: str,
-    audio: Path,
-    *,
-    theme: str | None = None,
-    palette: Mapping[str, str] | None = None,
-    band: Mapping[str, object] | None = None,
-    overlays: Sequence[Mapping[str, object]] = (),
-    browsers: Sequence[Mapping[str, object]] = (),
-) -> str:
+@dataclass(frozen=True)
+class PlayerPage:
     """The page for ``cast`` with ``audio`` (MP3) embedded as a data URL.
 
     ``overlays`` (see ``narratty.render.overlays.page_overlays``) are drawn over the
     player and follow its clock, as do ``browsers`` (see
     ``narratty.render.browser.page_views``), below the overlays.
     """
-    audio_url = "data:audio/mpeg;base64," + base64.b64encode(audio.read_bytes()).decode("ascii")
-    options: dict[str, object] = {"audioUrl": audio_url, "fit": "width", "preload": True}
-    if theme:
-        options["theme"] = theme
-    return f"""<!doctype html>
+
+    title: str
+    cast: str
+    audio: Path
+    _: KW_ONLY
+    theme: str | None = None
+    palette: Mapping[str, str] | None = None
+    band: Mapping[str, object] | None = None
+    overlays: Sequence[Mapping[str, object]] = ()
+    browsers: Sequence[Mapping[str, object]] = ()
+
+    def render(self) -> str:
+        """The page's HTML."""
+        audio_url = "data:audio/mpeg;base64," + base64.b64encode(self.audio.read_bytes()).decode("ascii")
+        options: dict[str, object] = {"audioUrl": audio_url, "fit": "width", "preload": True}
+        if self.theme:
+            options["theme"] = self.theme
+        band = self.band
+        return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{html.escape(title)}</title>
+<title>{html.escape(self.title)}</title>
 <link rel="stylesheet" href="{_CDN}/asciinema-player.css" integrity="{_CSS_SRI}" crossorigin="anonymous">
 <style>
 body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #1e1e1e; }}
-{_OVERLAY_CSS}{_BROWSER_CSS}{palette_css(palette) if palette else ""}</style>
+{_OVERLAY_CSS}{_BROWSER_CSS}{palette_css(self.palette) if self.palette else ""}</style>
 </head>
 <body>
 <div id="stage">{_band_html(band)}<div id="player"></div></div>
 <script src="{_CDN}/asciinema-player.min.js" integrity="{_JS_SRI}" crossorigin="anonymous"></script>
 <script>
 const player = AsciinemaPlayer.create(
-  {{ data: {_script_json(cast)} }}, document.getElementById("player"), {_script_json(options)}
+  {{ data: {_script_json(self.cast)} }}, document.getElementById("player"), {_script_json(options)}
 );
-const overlays = {_script_json(list(overlays))};
-const browsers = {_script_json(list(browsers))};
+const overlays = {_script_json(list(self.overlays))};
+const browsers = {_script_json(list(self.browsers))};
 {_OVERLAY_JS}{_BROWSER_JS}{_BAND_JS if band and not band.get("color") else ""}</script>
 </body>
 </html>
