@@ -8,6 +8,7 @@ published site the way mkdocs builds it: ``site_url`` plus the page's path under
 from __future__ import annotations
 
 import posixpath
+from dataclasses import dataclass
 from pathlib import Path
 
 from narratty.spec.markdown.source import mkdocs_config
@@ -23,23 +24,37 @@ def resolve_link(href: str, doc: Path) -> str:
         return href
     if href.startswith(("mailto:", "tel:")):
         raise LinkError(f"{href} is not a web page")
-    found = mkdocs_config(doc)
-    site_url = str(found[1].get("site_url") or "") if found else ""
-    if found is None or not site_url:
-        raise LinkError(f"{href} is relative; set site_url in mkdocs.yml or link the full URL")
-    folder, data = found
-    docs_dir = (folder / str(data.get("docs_dir", "docs"))).resolve()
+    site = _Site.of(href, doc)
     try:
-        page = doc.resolve().relative_to(docs_dir).as_posix()
+        page = doc.resolve().relative_to(site.docs_dir).as_posix()
     except ValueError as error:
-        raise LinkError(f"{doc} is not under docs_dir {docs_dir}") from error
+        raise LinkError(f"{doc} is not under docs_dir {site.docs_dir}") from error
     path, _, anchor = href.partition("#")
     target = posixpath.normpath(posixpath.join(posixpath.dirname(page), path)) if path else page
     if target.startswith(".."):
         raise LinkError(f"{href} points outside docs_dir")
-    directory_urls = data.get("use_directory_urls", True) is not False
-    url = site_url.rstrip("/") + "/" + _page_path(target, directory_urls=directory_urls)
+    url = site.url.rstrip("/") + "/" + _page_path(target, directory_urls=site.directory_urls)
     return url + (f"#{anchor}" if anchor else "")
+
+
+@dataclass(frozen=True)
+class _Site:
+    """What mkdocs.yml says about the published site."""
+
+    url: str
+    docs_dir: Path
+    directory_urls: bool
+
+    @classmethod
+    def of(cls, href: str, doc: Path) -> _Site:
+        """The site ``doc`` is published on; ``href`` names the link that needs it."""
+        found = mkdocs_config(doc)
+        site_url = str(found[1].get("site_url") or "") if found else ""
+        if found is None or not site_url:
+            raise LinkError(f"{href} is relative; set site_url in mkdocs.yml or link the full URL")
+        folder, data = found
+        docs_dir = (folder / str(data.get("docs_dir", "docs"))).resolve()
+        return cls(site_url, docs_dir, data.get("use_directory_urls", True) is not False)
 
 
 def _page_path(target: str, *, directory_urls: bool) -> str:
